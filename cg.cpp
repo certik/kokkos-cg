@@ -579,7 +579,7 @@ void print_usage(const char* prog) {
               << "       " << prog << " --header\n"
               << "  side    : integer >= 2 for graph, or mesh for thermal2\n"
               << "  order   : spatial | shuffled | blocked (graph), thermal | rcm | grouped (mesh)\n"
-              << "  variant : plain | fused | jacobi | delta | split | hybrid\n"
+              << "  variant : plain | fused | jacobi | delta | split | hybrid | export\n"
               << "  repeats : integer >= 1 (timed solves after 1 warmup solve)\n";
 }
 
@@ -626,6 +626,26 @@ int main(int argc, char* argv[]) {
             if (order_str == "blocked") return build_problem(side, Ordering::Blocked);
             throw std::invalid_argument("expected spatial, shuffled or blocked");
         };
+
+        // Use prepare.py's native CSR format so other solvers see identical inputs.
+        if (!mesh && variant_str == "export") {
+            const HostProblem hp = load();
+            const auto path = "data/" + std::to_string(side) + "-" + std::string(order_str) + ".bin";
+            std::ofstream file(path, std::ios::binary);
+            file.exceptions(std::ios::badbit | std::ios::failbit);
+            file.write(reinterpret_cast<const char*>(&hp.n), sizeof(hp.n));
+            file.write(reinterpret_cast<const char*>(&hp.nnz), sizeof(hp.nnz));
+            auto write = [&](const auto& v) {
+                file.write(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(v[0]));
+            };
+            write(hp.row_ptr);
+            write(hp.col_idx);
+            write(hp.values);
+            write(hp.b);
+            write(hp.x_true);
+            file.close();
+            return 0;
+        }
 
         Variant variant{};
         if (variant_str == "plain") {

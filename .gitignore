@@ -7,3 +7,4 @@ install/
 data/
 tuning/
 *.log
+__pycache__/

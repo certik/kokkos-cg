@@ -1,5 +1,55 @@
 # Sparse conjugate gradients with Kokkos
 
+## Fortran
+
+[Full timing tables](comparison.md) · [Fortran data](fortran-results.csv) ·
+[Kokkos reference](results.csv)
+
+`solve.f90` implements all six variants in Fortran 2023. Each Kokkos
+parallel loop corresponds to a `do concurrent` loop, using `reduce` for
+scalar products and `local` for row temporaries. The inner CSR traversal
+is serial within a row, and each CG iteration depends on the preceding one.
+There are no OpenMP directives. `benchmark.f90` loads the same CSR, RHS and
+exact solution as C++, converts indexing to one-based, precomputes the
+inverse diagonal and, if needed, checks and packs the signed offsets.
+
+First follow **Building** and **Real mesh** below. Use a separate LFortran
+checkout with its `llvm11` Pixi compiler built. From the benchmark directory:
+
+```sh
+pixi run bash build-fortran.sh
+LF=../lfortran-28
+CG=$PWD
+(cd "$LF" && pixi run -e llvm11 bash "$CG/build-fortran.sh" lfortran)
+pixi run python compare.py > fortran-results.csv
+pixi run python report.py > comparison.md
+```
+
+The default benchmark Pixi environment supplies GFortran 16.2.0 and Flang
+23.1.7. Both use `-O3 -march=native`. Flang maps `do concurrent` to host
+OpenMP with `-fopenmp -fdo-concurrent-to-openmp=host`. For GFortran, the
+one-core binary is serial. At 2–16 cores `-ftree-parallelize-loops=N` builds
+a separate binary per core count. Inspect `build/gnu/loops-N.log`: GCC
+parallelized only four solver vector updates, not the sparse matrix product
+or reductions. The requested team size is not the number of cores doing
+useful work throughout a solve.
+
+LFortran 0.70.0-49-g4e5690e005 (LLVM 11.1.0) uses `--fast --openmp` with
+the LLVM OpenMP runtime in its own Pixi environment. This is CPU execution,
+not GPU offload. Both Flang and LFortran use the same OpenMP-enabled binary
+even at one thread. Compiler optimization and floating-point policies differ.
+
+`compare.py` runs all six variants on a small graph first, then follows
+the cases in `results.csv`, with the same OpenMP places, problem sizes,
+warmup and repeat counts. The serial GFortran binary does not use OpenMP,
+so the OS chooses its CPU. The Fortran timer uses 64-bit `system_clock`
+around the solve only. Unlike the original C++ run, the driver verifies
+**each** measured solution outside the timer, not just the last. The CSV
+records maximum errors and the observed iteration range since parallel
+reduction order can change the iteration at which the tolerance is met.
+The Kokkos values are from the earlier run on this machine, not interleaved
+with the Fortran measurements. Small timing differences are not conclusive.
+
 ## Local results
 
 AMD Ryzen 9 9955HX, two 32 MiB L3 caches, GCC 16.2, Kokkos 5.3.1 OpenMP.

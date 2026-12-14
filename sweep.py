@@ -15,27 +15,31 @@ def physical_cores():
     return [list(group.values()) for group in groups.values()]
 
 
-parser = argparse.ArgumentParser()
-parser.add_argument("size")
-parser.add_argument("order")
-parser.add_argument("variants", nargs="+")
-parser.add_argument("--cores", type=int, nargs="+", default=[1, 2, 4, 8, 16])
-parser.add_argument("--repeats", type=int, default=5)
-parser.add_argument("--compact", action="store_true")
-args = parser.parse_args()
-groups = physical_cores()
-for count in args.cores:
+def environment(count, compact=False):
+    groups = physical_cores()
     # Balance across L3 caches, keeping adjacent row ranges on the same cache.
     cpus = [c for group in groups for c in group]
-    if not args.compact:
+    if not compact:
         spread = [group[i] for i in range(max(map(len, groups)))
                   for group in groups if i < len(group)]
         cpus = [c for c in cpus if c in spread[:count]]
     if not 0 < count <= len(cpus):
-        parser.error(f"cannot select {count} physical cores")
+        raise ValueError(f"cannot select {count} physical cores")
     places = ",".join(f"{{{c}}}" for c in cpus[:count])
-    env = dict(os.environ, OMP_NUM_THREADS=str(count), OMP_PLACES=places,
-               OMP_PROC_BIND="close", OMP_DYNAMIC="false")
-    for variant in args.variants:
-        subprocess.run(["build/cg", args.size, args.order, variant, str(args.repeats)],
-                       env=env, check=True)
+    return dict(os.environ, OMP_NUM_THREADS=str(count), OMP_PLACES=places,
+                OMP_PROC_BIND="close", OMP_DYNAMIC="false")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("size")
+    parser.add_argument("order")
+    parser.add_argument("variants", nargs="+")
+    parser.add_argument("--cores", type=int, nargs="+", default=[1, 2, 4, 8, 16])
+    parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--compact", action="store_true")
+    args = parser.parse_args()
+    for count in args.cores:
+        for variant in args.variants:
+            subprocess.run(["build/cg", args.size, args.order, variant, str(args.repeats)],
+                           env=environment(count, args.compact), check=True)
