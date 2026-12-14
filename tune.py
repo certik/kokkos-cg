@@ -48,7 +48,7 @@ def sweep(binaries):
         for i, case in enumerate(csv.DictReader(reference)):
             start = i % len(names)
             times = {name: measure(binaries[name], case, name.startswith("lfortran"),
-                                   "sell" if name.startswith("lfortran") and name.endswith("_sell") else None)
+                                   name.split("_")[-1] if name.startswith("lfortran_") else None)
                      for name in names[start:] + names[:start]}
             writer.writerow([case["order"], case["variant"], case["threads"],
                              *(f"{times[name]:.3f}" for name in names)])
@@ -61,6 +61,8 @@ if __name__ == "__main__":
                         help="measure both CSR and SELL with the same Fortran binary")
     parser.add_argument("--baseline", help="same SELL source built with the previous LFortran")
     parser.add_argument("--tuned", help="additional GCC SELL executable with solver-specific tuning")
+    parser.add_argument("--wide", help="additional wide-slice GCC SELL executable")
+    parser.add_argument("--symmetric", action="store_true", help="include the tiled symmetric layout")
     parser.add_argument("original", nargs="?", help="original GCC executable")
     parser.add_argument("gcc_csr")
     parser.add_argument("gcc_sell")
@@ -71,12 +73,16 @@ if __name__ == "__main__":
         parser.error("provide both original and clang_sell, or omit both")
     if args.baseline and not args.layouts:
         parser.error("--baseline requires --layouts")
+    if args.symmetric and not args.layouts:
+        parser.error("--symmetric requires --layouts")
     binaries = {name: getattr(args, name)
-                for name in ("original", "gcc_csr", "gcc_sell", "tuned", "clang_sell", "lfortran")
+                for name in ("original", "gcc_csr", "gcc_sell", "tuned", "wide", "clang_sell", "lfortran")
                 if getattr(args, name)}
     if args.layouts:
         binaries["lfortran_csr"] = binaries.pop("lfortran")
         if args.baseline:
             binaries["lfortran_baseline_sell"] = args.baseline
         binaries["lfortran_sell"] = args.lfortran
+        if args.symmetric:
+            binaries["lfortran_symmetric"] = args.lfortran
     sweep(binaries)

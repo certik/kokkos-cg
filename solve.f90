@@ -1,18 +1,18 @@
 module cg_solver
     use iso_fortran_env, only: real64, int16
     implicit none
-    integer, parameter :: dp = real64, height = 16
+    integer, parameter :: dp = real64, height = 16, tile = 16384
     real(dp), parameter :: tol = 1.e-8_dp
 contains
-    subroutine solve(n, nnz, blocks, row, col, offset, a, id, b, inv, x, r, p, ap, &
-                     plain, jacobi, split, compressed, sell, ordered, iterations, residual)
-        integer, intent(in) :: n, nnz, blocks, row(blocks+1), col(nnz), id(n)
+    subroutine solve(n, nnz, blocks, row, col, offset, a, diag, b, inv, x, r, p, ap, &
+                     plain, jacobi, split, compressed, sell, symmetric, iterations, residual)
+        integer, intent(in) :: n, nnz, blocks, row(blocks+1), col(nnz)
         integer(int16), intent(in) :: offset(nnz)
-        real(dp), intent(in) :: a(nnz), b(n), inv(n)
+        real(dp), intent(in) :: a(nnz), diag(n), b(n), inv(n)
         real(dp), intent(out) :: x(n), r(n), p(n), ap(n), residual
-        logical, intent(in) :: plain, jacobi, split, compressed, sell, ordered
+        logical, intent(in) :: plain, jacobi, split, compressed, sell, symmetric
         integer, intent(out) :: iterations
-        integer :: i, k, j, ib, lane, first, base(height)
+        integer :: i, k, j, ib, lane, first
         real(dp) :: sums(height)
         real(dp) :: b2, rr, rho, next_rho, pap, alpha, beta, s
 
@@ -43,17 +43,47 @@ contains
 
         do iterations = 1, 4000
             pap = 0
-            if (sell) then
-                do concurrent (ib=1:blocks) local(first,base,sums,lane,k,j,i) reduce(+:pap)
+            if (symmetric) then
+                ! Each tile owns its output rows. Only edges inside the tile
+                ! update both endpoints; boundary edges are ordinary gathers.
+                do concurrent (ib=1:(n-1)/tile+1) local(first,i,k,j,s) reduce(+:pap)
+                    first = (ib-1)*tile
+                    do i = first+1, min(n,first+tile)
+                        ap(i) = diag(i)*p(i)
+                    end do
+                    do i = first+1, min(n,first+tile)
+                        s = ap(i)
+                        do k = row(2*i-1), row(2*i)-1
+                            if (compressed) then
+                                j = i + offset(k)
+                            else
+                                j = col(k)
+                            end if
+                            s = s + a(k)*p(j)
+                            ap(j) = ap(j) + a(k)*p(i)
+                        end do
+                        do k = row(2*i), row(2*i+1)-1
+                            if (compressed) then
+                                j = i + offset(k)
+                            else
+                                j = col(k)
+                            end if
+                            s = s + a(k)*p(j)
+                        end do
+                        ap(i) = s
+                        if (.not. split) pap = pap + s*p(i)
+                    end do
+                end do
+            else if (sell) then
+                do concurrent (ib=1:blocks) local(first,sums,lane,k,j) reduce(+:pap)
                     first = (ib-1)*height
                     do lane = 1, height
-                        sums(lane) = 0
-                        if (compressed) base(lane) = id(first+lane)
+                        sums(lane) = diag(first+lane)*p(first+lane)
                     end do
                     if (compressed) then
                         do k = row(ib), row(ib+1)-1
                             do lane = 1, height
-                                j = base(lane) + offset((k-1)*height+lane)
+                                j = first + lane + offset((k-1)*height+lane)
                                 sums(lane) = sums(lane) + a((k-1)*height+lane)*p(j)
                             end do
                         end do
@@ -65,20 +95,12 @@ contains
                             end do
                         end do
                     end if
-                    if (ordered) then
+                    do lane = 1, height
+                        ap(first+lane) = sums(lane)
+                    end do
+                    if (.not. split) then
                         do lane = 1, height
-                            ap(first+lane) = sums(lane)
-                        end do
-                        if (.not. split) then
-                            do lane = 1, height
-                                pap = pap + p(first+lane)*sums(lane)
-                            end do
-                        end if
-                    else
-                        do lane = 1, height
-                            i = id(first+lane)
-                            ap(i) = sums(lane)
-                            if (.not. split) pap = pap + p(i)*sums(lane)
+                            pap = pap + p(first+lane)*sums(lane)
                         end do
                     end if
                 end do

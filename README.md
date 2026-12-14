@@ -1,6 +1,62 @@
 # Sparse conjugate gradients with Kokkos
 
-## Packed Kokkos vs. optimized LFortran
+## Packed Fortran and symmetric tiles vs. four Kokkos builds
+
+**Blocked Jacobi CG, 384×384 graph**, Ryzen 9 9955HX. Median milliseconds
+per complete solve, five solves after one warmup. Lower is better.
+
+| Cores | Kokkos best | LF SELL, lock | LF SELL, atomic | LF speedup vs. Kokkos |
+|---:|---:|---:|---:|---:|
+| 1 | 44.534 | 42.441 | **42.140** | 1.057× |
+| 2 | 26.455 | **25.207** | 25.614 | 1.033× |
+| 4 | 13.618 | **12.142** | 12.354 | 1.102× |
+| 8 | 7.019 | 6.681 | **6.504** | 1.079× |
+| 16 | 5.132 | 5.051 | **4.496** | 1.141× |
+
+[All eight columns (CSV, ms)](symmetric-results.csv) ·
+[Layouts](#fortran-layouts) · [Reproduction](#reproducing-the-six-pr-comparison)
+
+Kokkos best is the lowest median of GCC CSR and three GCC SELL builds:
+native, generic scheduling and **32-row `-mgather`**, now run on all 65
+cases. LFortran uses LLVM 23 and the previous five compiler patches plus
+[PR #20754](https://github.com/lfortran/lfortran/pull/20754), which combines
+parallel scalar sums with atomic adds under `--fast`. The lock column is a
+same-source control, **not** a candidate for the LF speedup. On SELL alone,
+the compiler change gave 1.007× overall and 1.052× at 16 cores; it won only
+28/65 medians. Most gains come from the new Fortran layouts.
+
+| Cores | LF best vs. Kokkos best | Geometric mean (Kokkos ms / LF ms) |
+|---:|---:|---:|
+| 1 | 5/13 | 0.986× |
+| 2 | 5/13 | 0.977× |
+| 4 | 4/13 | 1.005× |
+| 8 | 11/13 | 1.132× |
+| 16 | 13/13 | 1.272× |
+| All | **38/65** | **1.069×** |
+
+Both sides select the best measured option per case, not an automatic
+runtime policy. One Fortran executable provides CSR, packed SELL and
+the symmetric layout. SELL won all 30 **within-Fortran** graph comparisons;
+symmetric tiles won all seven 16-core mesh comparisons. On grouped thermal2
+at 16 cores, symmetric plain CG took 78.789 ms vs. Kokkos's 125.782 ms.
+At two cores, wide Kokkos won every grouped case. Overall, 31 cases favored
+LF by more than 1.03×, 12 favored Kokkos by more than 1.03×, and 22 were
+inside that band. This is a descriptive threshold, not a significance test.
+
+With **fixed builds**, LF SELL beat GCC native SELL 45/65 (1.048×),
+generic SELL 42/65 (1.033×), wide SELL 44/65 (1.087×), and CSR 62/65
+(1.381×). Against the per-case Kokkos minimum, fixed LF SELL won 27/65
+(0.999×) and fixed symmetric storage won 13/65 (0.500×). The latter is
+deliberately specialized for bandwidth-limited multicore solves.
+
+An [independent repeat](symmetric-repeat.csv) compared LF SELL with the
+winning Kokkos executable from each selected row, not a new minimum.
+Blocked Jacobi stayed ahead on all five core counts (21 solves each);
+one-core hybrid reversed to a narrow LF lead. Wide Kokkos won four of
+five one-core grouped mesh repeats (11 solves each). No repeat replaces
+a measurement in the main sweep.
+
+## Packed Kokkos vs. optimized LFortran (previous round, `f7c4329`)
 
 **Blocked Jacobi CG, 384×384 graph**, Ryzen 9 9955HX. Median milliseconds
 per complete solve, five timed solves after one warmup. Lower is better.
@@ -232,7 +288,8 @@ not GPU offload. Both Flang and LFortran use the same OpenMP-enabled binary
 even at one thread. Compiler optimization and floating-point policies differ.
 
 `pixi run python compare.py --check-only` checks all six variants on
-625 rows, including partial SELL slices with blocked and shuffled rows.
+625 rows, including partial SELL slices with blocked and shuffled rows
+and a partial symmetric tile.
 Without `--check-only`, `compare.py` then benchmarks CSR following
 the cases in `results.csv`, with the same OpenMP places, problem sizes,
 warmup and repeat counts. The serial GFortran binary does not use OpenMP,
@@ -244,10 +301,76 @@ reduction order can change the iteration at which the tolerance is met.
 The Kokkos `-ffast-math` run was separate from the earlier Fortran runs on
 this machine. Small timing differences are not conclusive.
 
+### Fortran layouts
+
+The optional fourth argument to the Fortran driver is `csr` (default),
+`sell` or `symmetric`. The last two keep the diagonal in a separate
+contiguous vector. All layouts use double precision, the same stopping
+rule and the same independent check against the original CSR matrix.
+
+`sell` uses 16-row slices and sorts rows by length within windows of 512.
+As in packed Kokkos, the same permutation applies to both matrix axes,
+the RHS and the inverse diagonal. That keeps the output contiguous.
+The driver unpacks the solution before verification. If a local permutation
+would overflow a compressed offset, it keeps the original ordering.
+
+`symmetric` requires sorted, unique columns and checks exact symmetry at
+setup. A `do concurrent` iteration owns 16,384 consecutive output rows.
+Inside its tile, each upper-triangle entry contributes to both endpoints.
+Edges crossing a tile boundary are stored in both directions, so no worker
+writes another worker's output. This reduces matrix traffic at the cost of
+indirect writes and less parallelism. For example, the graph only has nine
+tiles, too few to keep 16 cores busy. Both compressed modes still use checked
+16-bit displacements. Setup and verification are outside the timed region.
+
+### Reproducing the six-PR comparison
+
+Build the [Kokkos executables](#building), including `build/generic/cg`
+and the [wide build](#packed-kokkos-vs-optimized-lfortran-previous-round-f7c4329),
+prepare the [mesh](#real-mesh) and export the graph inputs with
+`pixi run bash build-fortran.sh`. Start with the four patches on the
+[LLVM 23 base](llvm23.md#how-to-reproduce) and use the current Fortran
+sources for both builds. The sixth patch changes the ASR schema, so
+`build` must regenerate the headers. In a disposable checkout, turn the
+atomic path off for the control and then restore the patched source.
+
+```sh
+CG=$PWD
+(
+    set -eo pipefail
+    cd ../lf-cg-repro
+    export CMAKE_BUILD_PARALLEL_LEVEL=8
+    git fetch origin refs/pull/20753/head refs/pull/20754/head
+    git diff 8d0628ee93^ 8d0628ee93 -- src/libasr | git apply -
+    git diff 95f9de4dbc^ 95f9de4dbc -- src/libasr | git apply -
+    pixi run -e llvm23 build
+    file=src/libasr/pass/openmp.cpp
+    cp "$file" build/llvm23/openmp-enabled.cpp
+    sed -i 's/bool atomic = parallel && can_use_atomic_sums(reduction_clauses);/bool atomic = false;/' "$file"
+    grep -q 'bool atomic = false;' "$file"
+    pixi run -e llvm23 rebuild
+    pixi run -e llvm23 bash "$CG/build-fortran.sh" lfortran
+    cp "$CG/build/lf/cg" "$CG/build/lf/cg-control"
+    cp build/llvm23/openmp-enabled.cpp "$file"
+    pixi run -e llvm23 rebuild
+    pixi run -e llvm23 bash "$CG/build-fortran.sh" lfortran
+)
+pixi run python compare.py --check-only
+pixi run python tune.py --layouts --symmetric --baseline build/lf/cg-control \
+    --tuned build/generic/cg --wide build/wide/cg \
+    build/csr/cg build/cg build/lf/cg > rerun-symmetric.csv
+```
+
+The `lfortran_baseline_sell_ms` control uses the six-patch compiler with
+the new atomic path disabled in `handle_reduction_vars`.
+This keeps the same generated headers and runtime modules. The other
+three LFortran columns use a single executable with the new path enabled.
+
 ### Fortran SELL
 
-The optional fourth argument to the Fortran driver selects `csr` (default)
-or `sell`. Fortran schedules rows by length within 512-row windows without
+The original Fortran SELL comparison below used the sources at `f7c4329`.
+
+That version schedules rows by length within 512-row windows without
 renumbering the unknowns. Kokkos uses eight rows per slice;
 Fortran uses 16. The Fortran driver pads the final slice with zero rows
 and zero RHS entries so the inner loops have a constant trip count. It
@@ -265,7 +388,7 @@ unchanged. There are no intrinsics specific to a CPU instruction set.
 Build the [GCC Kokkos executables](#building), prepare the
 [mesh](#real-mesh), and run `pixi run bash build-fortran.sh` for graph
 exports. Follow the [four-PR compiler build](llvm23.md#how-to-reproduce)
-with **this checkout's** Fortran sources. Then, from the benchmark root:
+with the `f7c4329` Fortran sources. Then, from the benchmark root:
 
 ```sh
 CG=$PWD
