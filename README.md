@@ -1,9 +1,33 @@
 # Sparse conjugate gradients with Kokkos
 
+## Kokkos vs. Fortran: LLVM 23 results
+
+On an AMD Ryzen 9 9955HX, **one LFortran build with four compiler changes
+had the lowest median solve time in all 65 comparisons** against Kokkos,
+GFortran and Flang. Across 13 problem/solver combinations at 1, 2, 4, 8 and
+16 cores, its geometric-mean speedup over the fastest competitor in each
+case was **1.24×**. Two margins were below 3%. This is a result for this
+machine and workload, not a claim about other CPUs or sparse matrices.
+
+**Blocked Jacobi CG, 384×384 graph** — median milliseconds per solve after
+one warmup, five timed solves. Lower is better. Kokkos best is the lower
+median of the standard and `-ffast-math` builds.
+
+| Cores | Kokkos best | GFortran | Flang | LFortran (LLVM 23) |
+|---:|---:|---:|---:|---:|
+| 1 | 126.203 | 72.349 | 90.702 | **65.994** |
+| 2 | 70.716 | 104.206 | 50.691 | **37.101** |
+| 4 | 35.421 | 104.733 | 25.503 | **18.381** |
+| 8 | 18.103 | 104.352 | 14.165 | **10.080** |
+| 16 | 11.013 | 104.394 | 9.898 | **6.848** |
+
+[Compiler revisions, results and reproduction](llvm23.md) ·
+[All 65 comparisons (CSV, ms)](llvm23-results.csv)
+
 ## Fortran
 
-[Full timing tables](comparison.md) · [Fortran data](fortran-results.csv) ·
-[Kokkos reference](results.csv)
+Original LLVM 11 run: [timing tables](comparison.md) ·
+[Fortran data](fortran-results.csv) · [Kokkos reference](results.csv)
 
 `solve.f90` implements all six variants in Fortran 2023. Each Kokkos
 parallel loop corresponds to a `do concurrent` loop, using `reduce` for
@@ -50,7 +74,7 @@ reduction order can change the iteration at which the tolerance is met.
 The Kokkos `-ffast-math` run was separate from the earlier Fortran runs on
 this machine. Small timing differences are not conclusive.
 
-## Local results
+## Local results (original Kokkos runs)
 
 AMD Ryzen 9 9955HX, two 32 MiB L3 caches, GCC 16.2, Kokkos 5.3.1 OpenMP.
 Each cell shows the faster five-solve median in milliseconds from the
@@ -161,7 +185,7 @@ manufactured solution are deterministic.
 | `split` | Same compressed CG, but compute pᵀAp separately from SpMV |
 | `hybrid` | Same Jacobi PCG, but compute pᵀAp separately from SpMV |
 
-Each CSV row reports a median and minimum in seconds, not throughput.
+The Kokkos driver's CSV reports a median and minimum in seconds, not throughput.
 Timed work includes zeroing the guess, initialization, all iterations and
 the final fence. Excludes generation, reordering, index conversion, allocation,
 inverse diagonal setup, transfers, one warmup solve, and final host verification.
