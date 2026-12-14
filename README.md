@@ -1,6 +1,41 @@
 # Sparse conjugate gradients with Kokkos
 
-## Kokkos vs. Fortran: LLVM 23 results
+## Tuned Kokkos vs. LFortran
+
+On the Ryzen 9 9955HX, **GCC with eight-row sliced ELL beat LFortran at all
+five core counts on blocked Jacobi**. On one core, Kokkos went from 127.4 ms
+to 76.0 ms with tuned CSR and to 51.3 ms with sliced ELL. The last step is
+a change of sparse storage format, not just compiler flags. LFortran still
+uses CSR. All implementations solve the same system to the same tolerance.
+
+**Blocked Jacobi CG, 384×384 graph** — median milliseconds per solve, five
+timed solves after one warmup. Lower is better.
+
+| Cores | Original GCC | GCC CSR | GCC SELL | Clang SELL | LFortran LLVM 23 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 127.385 | 76.003 | **51.269** | 62.133 | 66.070 |
+| 2 | 72.111 | 43.602 | **29.061** | 54.473 | 36.698 |
+| 4 | 35.331 | 21.258 | **14.370** | 31.275 | 18.099 |
+| 8 | 18.298 | 11.018 | **7.714** | 20.779 | 9.714 |
+| 16 | 12.255 | 7.032 | **5.301** | 15.779 | 6.400 |
+
+Across all 65 cases, the same GCC SELL binary beat the original GCC fast-math
+build in **64/65** (1.68× geometric-mean speedup), tuned GCC CSR in **63/65**
+(1.34×), Clang SELL in **60/65** (1.63×), and LFortran in **46/65**
+(1.18×). Each speedup is the geometric mean of the other column's median
+divided by GCC SELL's median, with equal weight per case. Thirteen comparisons
+with LFortran were within a factor of 1.03 in either direction. Treat close
+results as approximate on this single host.
+
+The advantage over LFortran was larger on the graph (1.36×, 27/30 wins)
+than on the thermal2 mesh (1.05×, 19/35). On grouped thermal2 Jacobi, GCC
+SELL took 313.2 ms vs. LFortran's 393.5 ms on one core, but 143.3 vs.
+141.5 ms on 16 cores. The only regression against original GCC was 16-core
+RCM `delta`: 110.1 ms vs. 105.8 ms.
+
+[Full sweep (CSV, ms)](tuned-results.csv) · [Tuning and reproduction](#kokkos-tuning)
+
+## Earlier LLVM 23 results with the original Kokkos code
 
 On an AMD Ryzen 9 9955HX, **one LFortran build with four compiler changes
 had the lowest median solve time in all 65 comparisons** against Kokkos,
@@ -29,7 +64,7 @@ median of the standard and `-ffast-math` builds.
 Original LLVM 11 run: [timing tables](comparison.md) ·
 [Fortran data](fortran-results.csv) · [Kokkos reference](results.csv)
 
-`solve.f90` implements all six variants in Fortran 2023. Each Kokkos
+`solve.f90` implements all six variants in Fortran 2023. Each original Kokkos
 parallel loop corresponds to a `do concurrent` loop, using `reduce` for
 scalar products and `local` for row temporaries. The inner CSR traversal
 is serial within a row, and each CG iteration depends on the preceding one.
@@ -119,15 +154,65 @@ is [Kokkos 5.3.1](https://github.com/kokkos/kokkos/releases/tag/5.3.1).
 git clone --depth 1 --branch 5.3.1 https://github.com/kokkos/kokkos.git ../kokkos
 pixi run kokkos
 pixi run build
+
+# Additional builds for the tuned comparison:
+pixi run build-csr
+pixi run kokkos-clang
+pixi run build-clang
+pixi run ctest --test-dir build --output-on-failure
 ```
 
 The first task installs a Release build with OpenMP under `install/`.
-Native tuning is for this machine; rebuild on a new CPU. The C++ solver
-uses `-O3 -march=native -mtune=native -ffast-math -fopenmp` with GCC.
-Graph generation and final host verification retain ordinary floating-point
-semantics on GCC. No explicit SIMD or architecture-specific kernels.
-The solver uses Kokkos Core,
-not Kokkos Kernels. Python is only for setup and launching runs.
+Native tuning is for this machine; rebuild on a new CPU. The solver uses
+Kokkos Core, not Kokkos Kernels. Python is only for setup and launching runs.
+
+## Kokkos tuning
+
+`build/cg` (GCC 16.2) and `build/clang/cg` (Clang 23.1.7) use the same
+eight-row **SELL-C-σ** layout. `build/csr/cg` uses GCC and the same tuned
+solver with one row per slice, no row sorting and no padding (CSR).
+
+- **Storage:** within each 512-row window, schedule rows in order of length.
+  Pack eight rows at a time, interleaving their first entries, then their
+  second entries, and so on. Pad short rows with zeros. This exposes eight
+  independent sums without intrinsics. Restore the original row index on
+  output; column numbers, vectors and the verification matrix never change.
+  `delta` and `split` still use checked 16-bit offsets from the original row.
+- **Reductions:** on the host, accumulate residual norms over up to 256
+  consecutive elements before updating the Kokkos reduction. Reuse each
+  consumed `Ap` slot for the preconditioned residual instead of streaming
+  another vector. Use 32-bit Kokkos range indices.
+- **Flags:** both use `-O3 -march=native -mtune=native -fopenmp`. Only
+  `solver.cpp` gets `-ffast-math -fno-finite-math-only`, retaining nonfinite
+  checks. Clang also uses `-fno-unroll-loops`, which helped the eight-row
+  kernel. Setup and final verification are compiled without fast math.
+  Each compiler has its own Kokkos 5.3.1 OpenMP build.
+
+We screened standard and fast math, vector width preferences, unrolling,
+vectorization, GCC LTO, tile sizes and slice heights on subsets of the suite.
+To explore another layout, configure a separate build with
+`-DCG_SLICE_HEIGHT=1`, `2`, `4`, `8`, `16` or `32`. Use `-DCG_FAST_MATH=OFF`
+for standard math. Packing is untimed, so these results are most relevant
+when the same matrix is reused.
+
+To repeat the comparison, first prepare the [mesh](#real-mesh), then build
+the [four-change LFortran executable](llvm23.md#how-to-reproduce) using the
+same Fortran sources. Build the original GCC fast-math driver separately:
+
+```sh
+mkdir -p build/original
+git archive 0a62f73 CMakeLists.txt cg.cpp thermal.hpp | tar -x -C build/original
+pixi run cmake -S build/original -B build/original/out -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DKokkos_ROOT="$PWD/install"
+pixi run cmake --build build/original/out
+pixi run python tune.py build/original/out/cg build/csr/cg build/cg \
+    build/clang/cg build/lf/cg > rerun-tuned.csv
+```
+
+`tune.py` follows the cases in `results.csv`, rotating which executable
+runs first on each row. The five columns are fixed builds, not per-case
+minima. The original column is GCC with fast math, not the better of two
+historical medians. The original LLVM 11 and LLVM 23 tables use separate runs.
 
 ## Real mesh
 
@@ -156,7 +241,7 @@ OMP_NUM_THREADS=1 OMP_PROC_BIND=false pixi run ./build/cg --header
 pixi run python sweep.py mesh grouped delta split
 pixi run python sweep.py 384 blocked plain jacobi hybrid
 
-# Reproduce results.csv with the current build (about two minutes)
+# Run the same cases as results.csv with the current build
 pixi run bash benchmark.sh > rerun.csv
 ```
 
@@ -193,7 +278,7 @@ Every solve uses the Euclidean residual relative to the RHS, tolerance `1e-8`.
 The host recomputes `b - Ax` for the final solution using the original 32-bit
 CSR and checks the solution against the manufactured answer.
 
-The compressed format reduces bytes read in the hot loop, not peak allocation:
+The compressed format reduces bytes read in the hot loop:
 the program retains the original indices for validation and comparison. The
 reordering cost makes these options most useful when solving repeatedly with
 the same sparsity pattern.

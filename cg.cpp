@@ -1,4 +1,4 @@
-#include <Kokkos_Core.hpp>
+#include "solver.hpp"
 #include "thermal.hpp"
 
 #include <algorithm>
@@ -8,16 +8,15 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace {
 
-constexpr double kTol = 1e-8;
 constexpr double kRadius = 1.65;
 constexpr double kRadius2 = kRadius * kRadius;
 constexpr double kJitter = 0.4;
@@ -25,8 +24,6 @@ constexpr double kShift = 0.02;
 constexpr uint64_t kSeed = 0x9e3779b97f4a7c15ULL;
 
 enum class Ordering { Spatial, Shuffled, Blocked };
-enum class Variant { Plain, Fused, Jacobi, Delta, Split, Hybrid };
-
 struct SplitMix64 {
     uint64_t state;
 
@@ -67,31 +64,6 @@ struct HostProblem {
     std::vector<double> x_true;
 };
 
-struct DeviceProblem {
-    int n = 0;
-    int nnz = 0;
-    Kokkos::View<int*> row_ptr;
-    Kokkos::View<int*> col_idx;
-    Kokkos::View<double*> values;
-    Kokkos::View<double*> inv_diag;
-    Kokkos::View<double*> b;
-    Kokkos::View<double*> x;
-    Kokkos::View<double*> r;
-    Kokkos::View<double*> z;
-    Kokkos::View<double*> p;
-    Kokkos::View<double*> Ap;
-};
-
-struct SolveResult {
-    int iterations = 0;
-    double recursive_rel_res = 0.0;
-    bool converged = false;
-};
-
-// Keep the generated system identical to the original Fortran inputs.
-#if defined(__GNUC__) && !defined(__clang__)
-[[gnu::optimize("no-fast-math")]]
-#endif
 HostProblem build_problem(int side, Ordering ordering) {
     const int64_t n64 = static_cast<int64_t>(side) * static_cast<int64_t>(side);
     if (n64 > std::numeric_limits<int>::max()) {
@@ -237,9 +209,12 @@ HostProblem build_problem(int side, Ordering ordering) {
         }
     }
 
-    // Compute RHS b = A * x_true.
+    // Match the original GCC export: accumulate rounded products in the RHS.
     prob.b.resize(prob.n);
     for (int row = 0; row < prob.n; ++row) {
+#ifdef __clang__
+#pragma clang fp contract(off)
+#endif
         double sum = 0.0;
         for (int k = prob.row_ptr[row]; k < prob.row_ptr[row + 1]; ++k) {
             sum += prob.values[k] * prob.x_true[prob.col_idx[k]];
@@ -250,316 +225,77 @@ HostProblem build_problem(int side, Ordering ordering) {
     return prob;
 }
 
-DeviceProblem upload_problem(const HostProblem& hp) {
+template<class T>
+Kokkos::View<T*> upload(const std::string& name, const std::vector<T>& src) {
+    Kokkos::View<T*> dst(name, src.size());
+    auto host = Kokkos::create_mirror_view(dst);
+    std::copy(src.begin(), src.end(), host.data());
+    Kokkos::deep_copy(dst, host);
+    return dst;
+}
+
+DeviceProblem upload_problem(const HostProblem& hp, bool compressed) {
     DeviceProblem dp;
     dp.n = hp.n;
-    dp.nnz = hp.nnz;
-    dp.row_ptr = Kokkos::View<int*>("row_ptr", hp.n + 1);
-    dp.col_idx = Kokkos::View<int*>("col_idx", hp.nnz);
-    dp.values = Kokkos::View<double*>("values", hp.nnz);
-    dp.inv_diag = Kokkos::View<double*>("inv_diag", hp.n);
-    dp.b = Kokkos::View<double*>("b", hp.n);
+    dp.inv_diag = upload("inv_diag", hp.inv_diag);
+    dp.b = upload("b", hp.b);
     dp.x = Kokkos::View<double*>("x", hp.n);
     dp.r = Kokkos::View<double*>("r", hp.n);
-    dp.z = Kokkos::View<double*>("z", hp.n);
     dp.p = Kokkos::View<double*>("p", hp.n);
     dp.Ap = Kokkos::View<double*>("Ap", hp.n);
 
-    auto h_row_ptr = Kokkos::create_mirror_view(dp.row_ptr);
-    auto h_col_idx = Kokkos::create_mirror_view(dp.col_idx);
-    auto h_values = Kokkos::create_mirror_view(dp.values);
-    auto h_inv_diag = Kokkos::create_mirror_view(dp.inv_diag);
-    auto h_b = Kokkos::create_mirror_view(dp.b);
+    // SELL-C-sigma: schedule similar-length rows together, leaving vector
+    // indices unchanged. With height 1 this is exactly the input CSR.
+    auto length = [&](int i) { return hp.row_ptr[i + 1] - hp.row_ptr[i]; };
+    std::vector<int> order(hp.n);
+    std::iota(order.begin(), order.end(), 0);
+    if constexpr (height > 1) {
+        for (int first = 0; first < hp.n;) {
+            const int last = first + std::min(512, hp.n - first);
+            std::stable_sort(order.begin() + first, order.begin() + last,
+                             [&](int i, int j) { return length(i) < length(j); });
+            first = last;
+        }
+        if (!std::is_sorted(order.begin(), order.end())) dp.row_id = upload("row_id", order);
+    }
 
-    std::copy(hp.row_ptr.begin(), hp.row_ptr.end(), h_row_ptr.data());
-    std::copy(hp.col_idx.begin(), hp.col_idx.end(), h_col_idx.data());
-    std::copy(hp.values.begin(), hp.values.end(), h_values.data());
-    std::copy(hp.inv_diag.begin(), hp.inv_diag.end(), h_inv_diag.data());
-    std::copy(hp.b.begin(), hp.b.end(), h_b.data());
-
-    Kokkos::deep_copy(dp.row_ptr, h_row_ptr);
-    Kokkos::deep_copy(dp.col_idx, h_col_idx);
-    Kokkos::deep_copy(dp.values, h_values);
-    Kokkos::deep_copy(dp.inv_diag, h_inv_diag);
-    Kokkos::deep_copy(dp.b, h_b);
-
+    std::vector<int> starts{0}, columns;
+    std::vector<int16_t> offsets;
+    std::vector<double> values;
+    values.reserve(hp.nnz);
+    if (compressed) offsets.reserve(hp.nnz);
+    else columns.reserve(hp.nnz);
+    for (int first = 0; first < hp.n;) {
+        const int count = std::min(height, hp.n - first);
+        // Heights divide 512, so the last row in each slice is the longest.
+        const int width = length(order[first + count - 1]);
+        if (width > (std::numeric_limits<int>::max() - starts.back()) / height)
+            throw std::runtime_error("packed matrix exceeds 32-bit indexing");
+        for (int k = 0; k < width; ++k) {
+            for (int a = 0; a < height; ++a) {
+                const int row = a < count ? order[first + a] : 0;
+                const bool valid = a < count && k < length(row);
+                const int pos = valid ? hp.row_ptr[row] + k : 0;
+                const int col = valid ? hp.col_idx[pos] : row;
+                values.push_back(valid ? hp.values[pos] : 0.0);
+                if (compressed) {
+                    const int delta = col - row;
+                    if (!std::in_range<int16_t>(delta))
+                        throw std::runtime_error("column offset exceeds int16; reorder or use fused");
+                    offsets.push_back(static_cast<int16_t>(delta));
+                } else {
+                    columns.push_back(col);
+                }
+            }
+        }
+        starts.push_back(static_cast<int>(values.size()));
+        first += count;
+    }
+    dp.slice_ptr = upload("slice_ptr", starts);
+    dp.values = upload("values", values);
+    if (compressed) dp.offsets = upload("offsets", offsets);
+    else dp.col_idx = upload("columns", columns);
     return dp;
-}
-
-using Offsets = Kokkos::View<int16_t*>;
-
-Offsets compress_columns(const HostProblem& hp) {
-    Offsets offsets("column offsets", hp.nnz);
-    auto host = Kokkos::create_mirror_view(offsets);
-    for (int i = 0; i < hp.n; ++i) {
-        for (int k = hp.row_ptr[i]; k < hp.row_ptr[i + 1]; ++k) {
-            const int delta = hp.col_idx[k] - i;
-            if (!std::in_range<int16_t>(delta))
-                throw std::runtime_error("column offset exceeds int16; reorder or use fused");
-            host(k) = static_cast<int16_t>(delta);
-        }
-    }
-    Kokkos::deep_copy(offsets, host);
-    return offsets;
-}
-
-template<class Columns>
-KOKKOS_INLINE_FUNCTION
-double row_dot(int i, const Kokkos::View<int*>& rows, const Columns& columns,
-               const Kokkos::View<double*>& values, const Kokkos::View<double*>& p) {
-    constexpr bool relative = std::is_same_v<Columns, Offsets>;
-    double sum = 0;
-    for (int k = rows(i); k < rows(i + 1); ++k) {
-        const int j = relative ? i + columns(k) : columns(k);
-        sum += values(k) * p(j);
-    }
-    return sum;
-}
-
-// A separate dot pass can beat fusion when p and Ap stay in cache.
-template<class Columns>
-double spmv_dot(const DeviceProblem& dp, Columns columns, bool split) {
-    const auto rows = dp.row_ptr;
-    const auto values = dp.values;
-    const auto p = dp.p;
-    const auto Ap = dp.Ap;
-    const Kokkos::RangePolicy<> policy(0, dp.n);
-    double pAp = 0;
-    if (split) {
-        Kokkos::parallel_for("spmv", policy, KOKKOS_LAMBDA(int i) {
-            Ap(i) = row_dot(i, rows, columns, values, p);
-        });
-        Kokkos::parallel_reduce("dot", policy, KOKKOS_LAMBDA(int i, double& acc) {
-            acc += p(i) * Ap(i);
-        }, pAp);
-    } else {
-        Kokkos::parallel_reduce("spmv_dot", policy, KOKKOS_LAMBDA(int i, double& acc) {
-            const double sum = row_dot(i, rows, columns, values, p);
-            Ap(i) = sum;
-            acc += p(i) * sum;
-        }, pAp);
-    }
-    if (!std::isfinite(pAp) || pAp <= 0.0)
-        throw std::runtime_error("CG breakdown: non-positive or non-finite p^T A p");
-    return pAp;
-}
-
-SolveResult solve_plain_cg(const DeviceProblem& dp, double tol, int max_iters) {
-    const int n = dp.n;
-    const auto b = dp.b;
-    const auto x = dp.x;
-    const auto r = dp.r;
-    const auto p = dp.p;
-    const auto Ap = dp.Ap;
-    const Kokkos::RangePolicy<> policy(0, n);
-
-    // Zero initial guess: x = 0, r = b, p = b.
-    Kokkos::deep_copy(x, 0.0);
-    Kokkos::deep_copy(r, b);
-    Kokkos::deep_copy(p, b);
-
-    double bnorm2 = 0.0;
-    Kokkos::parallel_reduce(
-        "plain_bnorm2", policy,
-        KOKKOS_LAMBDA(const int i, double& acc) {
-            const double bi = b(i);
-            acc += bi * bi;
-        },
-        bnorm2);
-
-    if (bnorm2 == 0.0) {
-        return {0, 0.0, true};
-    }
-
-    const double target_rr = (tol * tol) * bnorm2;
-    double rr = bnorm2;
-
-    for (int iter = 1; iter <= max_iters; ++iter) {
-        const double alpha = rr / spmv_dot(dp, dp.col_idx, true);
-
-        // 3. x = x + alpha * p
-        Kokkos::parallel_for(
-            "plain_axpy_x", policy, KOKKOS_LAMBDA(const int i) { x(i) += alpha * p(i); });
-
-        // 4. r = r - alpha * Ap
-        Kokkos::parallel_for(
-            "plain_axpy_r", policy, KOKKOS_LAMBDA(const int i) { r(i) -= alpha * Ap(i); });
-
-        // 5. rr_new = dot(r, r)
-        double rr_new = 0.0;
-        Kokkos::parallel_reduce(
-            "plain_dot_rr", policy,
-            KOKKOS_LAMBDA(const int i, double& acc) {
-                const double ri = r(i);
-                acc += ri * ri;
-            },
-            rr_new);
-
-        if (!std::isfinite(rr_new)) {
-            throw std::runtime_error("plain CG breakdown: non-finite residual norm");
-        }
-
-        if (rr_new <= target_rr) {
-            return {iter, std::sqrt(rr_new / bnorm2), true};
-        }
-
-        const double beta = rr_new / rr;
-
-        // 6. p = r + beta * p
-        Kokkos::parallel_for(
-            "plain_xpay_p", policy, KOKKOS_LAMBDA(const int i) { p(i) = r(i) + beta * p(i); });
-
-        rr = rr_new;
-    }
-
-    return {max_iters, std::sqrt(rr / bnorm2), false};
-}
-
-template<class Columns>
-SolveResult solve_fused_cg(const DeviceProblem& dp, Columns col_idx, double tol, int max_iters,
-                           bool split = false) {
-    const int n = dp.n;
-    const auto b = dp.b;
-    const auto x = dp.x;
-    const auto r = dp.r;
-    const auto p = dp.p;
-    const auto Ap = dp.Ap;
-    const Kokkos::RangePolicy<> policy(0, n);
-
-    // Zero initial guess fused with r = b, p = b, and ||b||^2.
-    double bnorm2 = 0.0;
-    Kokkos::parallel_reduce(
-        "fused_init", policy,
-        KOKKOS_LAMBDA(const int i, double& acc) {
-            const double bi = b(i);
-            x(i) = 0.0;
-            r(i) = bi;
-            p(i) = bi;
-            acc += bi * bi;
-        },
-        bnorm2);
-
-    if (bnorm2 == 0.0) {
-        return {0, 0.0, true};
-    }
-
-    const double target_rr = (tol * tol) * bnorm2;
-    double rr = bnorm2;
-
-    for (int iter = 1; iter <= max_iters; ++iter) {
-        const double alpha = rr / spmv_dot(dp, col_idx, split);
-
-        // 2. Fused x update, r update, and ||r||^2
-        double rr_new = 0.0;
-        Kokkos::parallel_reduce(
-            "fused_x_r_norm", policy,
-            KOKKOS_LAMBDA(const int i, double& acc) {
-                x(i) += alpha * p(i);
-                const double ri = r(i) - alpha * Ap(i);
-                r(i) = ri;
-                acc += ri * ri;
-            },
-            rr_new);
-
-        if (!std::isfinite(rr_new)) {
-            throw std::runtime_error("fused CG breakdown: non-finite residual norm");
-        }
-
-        if (rr_new <= target_rr) {
-            return {iter, std::sqrt(rr_new / bnorm2), true};
-        }
-
-        const double beta = rr_new / rr;
-
-        // 3. p = r + beta * p
-        Kokkos::parallel_for(
-            "fused_p_update", policy, KOKKOS_LAMBDA(const int i) { p(i) = r(i) + beta * p(i); });
-
-        rr = rr_new;
-    }
-
-    return {max_iters, std::sqrt(rr / bnorm2), false};
-}
-
-SolveResult solve_jacobi_pcg(const DeviceProblem& dp, double tol, int max_iters, bool split) {
-    const int n = dp.n;
-    const auto inv_diag = dp.inv_diag;
-    const auto b = dp.b;
-    const auto x = dp.x;
-    const auto r = dp.r;
-    const auto z = dp.z;
-    const auto p = dp.p;
-    const auto Ap = dp.Ap;
-    const Kokkos::RangePolicy<> policy(0, n);
-
-    // Zero initial guess fused with r = b, z = M^{-1} r, p = z, ||b||^2, and r^T z.
-    double bnorm2 = 0.0;
-    double rz = 0.0;
-    Kokkos::parallel_reduce(
-        "jacobi_init", policy,
-        KOKKOS_LAMBDA(const int i, double& b2_acc, double& rz_acc) {
-            const double bi = b(i);
-            const double zi = inv_diag(i) * bi;
-            x(i) = 0.0;
-            r(i) = bi;
-            z(i) = zi;
-            p(i) = zi;
-            b2_acc += bi * bi;
-            rz_acc += bi * zi;
-        },
-        Kokkos::Sum<double>(bnorm2), Kokkos::Sum<double>(rz));
-
-    if (bnorm2 == 0.0) {
-        return {0, 0.0, true};
-    }
-    if (!std::isfinite(rz) || rz <= 0.0) {
-        throw std::runtime_error("jacobi PCG breakdown: non-positive or non-finite initial r^T z");
-    }
-
-    const double target_rr = (tol * tol) * bnorm2;
-    double rr = bnorm2;
-
-    for (int iter = 1; iter <= max_iters; ++iter) {
-        const double alpha = rz / spmv_dot(dp, dp.col_idx, split);
-
-        // 2. Fused x/r/z update, ||r||^2 (Euclidean stopping norm), and r^T z
-        double rr_new = 0.0;
-        double rz_new = 0.0;
-        Kokkos::parallel_reduce(
-            "jacobi_x_r_z_norms", policy,
-            KOKKOS_LAMBDA(const int i, double& rr_acc, double& rz_acc) {
-                x(i) += alpha * p(i);
-                const double ri = r(i) - alpha * Ap(i);
-                const double zi = inv_diag(i) * ri;
-                r(i) = ri;
-                z(i) = zi;
-                rr_acc += ri * ri;
-                rz_acc += ri * zi;
-            },
-            Kokkos::Sum<double>(rr_new), Kokkos::Sum<double>(rz_new));
-
-        if (!std::isfinite(rr_new) || !std::isfinite(rz_new) || rz_new < 0.0) {
-            throw std::runtime_error("jacobi PCG breakdown: non-finite or negative norm");
-        }
-
-        rr = rr_new;
-        if (rr <= target_rr) {
-            return {iter, std::sqrt(rr / bnorm2), true};
-        }
-        if (rz_new == 0.0) {
-            throw std::runtime_error("jacobi PCG breakdown: zero r^T z before convergence");
-        }
-
-        const double beta = rz_new / rz;
-
-        // 3. p = z + beta * p
-        Kokkos::parallel_for(
-            "jacobi_p_update", policy, KOKKOS_LAMBDA(const int i) { p(i) = z(i) + beta * p(i); });
-
-        rz = rz_new;
-    }
-
-    return {max_iters, std::sqrt(rr / bnorm2), false};
 }
 
 int parse_positive_int(std::string_view text, std::string_view name, int min_val) {
@@ -589,10 +325,6 @@ void print_usage(const char* prog) {
 
 } // namespace
 
-// Check the final residual without the solver's finite-only assumptions.
-#if defined(__GNUC__) && !defined(__clang__)
-[[gnu::optimize("no-fast-math")]]
-#endif
 int main(int argc, char* argv[]) {
     Kokkos::ScopeGuard kokkos(argc, argv);
 
@@ -674,25 +406,12 @@ int main(int argc, char* argv[]) {
         }
 
         const HostProblem hp = load();
-        const DeviceProblem dp = upload_problem(hp);
         const bool compressed = variant == Variant::Delta || variant == Variant::Split;
-        const auto offsets = compressed ? compress_columns(hp) : Offsets{};
+        const DeviceProblem dp = upload_problem(hp, compressed);
         const int max_iters = std::max(1000, 10 * side);
 
         auto run_once = [&]() -> SolveResult {
-            switch (variant) {
-                case Variant::Plain:
-                    return solve_plain_cg(dp, kTol, max_iters);
-                case Variant::Fused:
-                    return solve_fused_cg(dp, dp.col_idx, kTol, max_iters);
-                case Variant::Delta:
-                case Variant::Split:
-                    return solve_fused_cg(dp, offsets, kTol, max_iters, variant == Variant::Split);
-                case Variant::Jacobi:
-                case Variant::Hybrid:
-                    return solve_jacobi_pcg(dp, kTol, max_iters, variant == Variant::Hybrid);
-            }
-            throw std::logic_error("unhandled variant");
+            return solve(dp, variant, max_iters);
         };
 
         // Untimed warmup solve.
