@@ -1,0 +1,18 @@
+[workspace]
+authors = ["Ondřej Čertík <ondrej@certik.us>"]
+channels = ["conda-forge"]
+name = "kokkos-cg"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[tasks]
+kokkos = "cmake -S ../kokkos -B kokkos-build -G Ninja -DCMAKE_INSTALL_PREFIX=$PWD/install -DCMAKE_BUILD_TYPE=Release -DKokkos_ENABLE_OPENMP=ON -DKokkos_ARCH_NATIVE=ON && cmake --build kokkos-build -j8 && cmake --install kokkos-build"
+build = "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKokkos_ROOT=$PWD/install && cmake --build build"
+
+[dependencies]
+cmake = ">=4.5.1,<5"
+ninja = ">=1.13.2,<2"
+gxx_linux-64 = ">=16.2.0,<17"
+python = ">=3.15.3,<3.16"
+scipy = ">=1.18.1,<2"
+numpy = ">=2.5.5,<3"

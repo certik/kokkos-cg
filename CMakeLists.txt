@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+project(sparse_cg LANGUAGES CXX)
+find_package(Kokkos 5 REQUIRED CONFIG)
+add_executable(cg cg.cpp)
+target_link_libraries(cg PRIVATE Kokkos::kokkos)
+target_compile_features(cg PRIVATE cxx_std_20)

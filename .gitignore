@@ -1,0 +1,9 @@
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+build/
+kokkos-build/
+install/
+data/
+tuning/
+*.log
