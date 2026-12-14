@@ -88,6 +88,10 @@ struct SolveResult {
     bool converged = false;
 };
 
+// Keep the generated system identical to the original Fortran inputs.
+#if defined(__GNUC__) && !defined(__clang__)
+[[gnu::optimize("no-fast-math")]]
+#endif
 HostProblem build_problem(int side, Ordering ordering) {
     const int64_t n64 = static_cast<int64_t>(side) * static_cast<int64_t>(side);
     if (n64 > std::numeric_limits<int>::max()) {
@@ -585,6 +589,10 @@ void print_usage(const char* prog) {
 
 } // namespace
 
+// Check the final residual without the solver's finite-only assumptions.
+#if defined(__GNUC__) && !defined(__clang__)
+[[gnu::optimize("no-fast-math")]]
+#endif
 int main(int argc, char* argv[]) {
     Kokkos::ScopeGuard kokkos(argc, argv);
 

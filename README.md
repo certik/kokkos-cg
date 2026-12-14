@@ -47,26 +47,29 @@ around the solve only. Unlike the original C++ run, the driver verifies
 **each** measured solution outside the timer, not just the last. The CSV
 records maximum errors and the observed iteration range since parallel
 reduction order can change the iteration at which the tolerance is met.
-The Kokkos values are from the earlier run on this machine, not interleaved
-with the Fortran measurements. Small timing differences are not conclusive.
+The Kokkos `-ffast-math` run was separate from the earlier Fortran runs on
+this machine. Small timing differences are not conclusive.
 
 ## Local results
 
 AMD Ryzen 9 9955HX, two 32 MiB L3 caches, GCC 16.2, Kokkos 5.3.1 OpenMP.
-Median milliseconds per solve, five repetitions. See [results.csv](results.csv)
-for all 65 measurements, including iteration counts, minimums and errors.
+Each cell shows the faster five-solve median in milliseconds from the
+[default](results-before-fast-math.csv) and [fast-math](results.csv) builds.
+The 1→16 ratio uses those selected medians, which may come from different
+builds. [Full tables](comparison.md) show both measurements alongside the best.
 
 | Problem / order / solver | 1 | 2 | 4 | 8 | 16 | 1→16 |
 |---|---:|---:|---:|---:|---:|---:|
-| Graph spatial plain | 204.88 | 107.87 | 53.69 | 26.02 | 12.71 | 16.12× |
-| Graph spatial Jacobi | 202.31 | 104.28 | 52.35 | 23.69 | 12.26 | 16.50× |
-| Graph shuffled Jacobi | 219.82 | 136.01 | 69.22 | 37.29 | 26.74 | 8.22× |
+| Graph spatial plain | 204.88 | 107.87 | 53.37 | 18.18 | 11.87 | 17.26× |
+| Graph spatial Jacobi | 201.88 | 104.28 | 51.41 | 17.89 | 11.18 | 18.05× |
+| Graph shuffled Jacobi | 219.82 | 136.01 | 69.22 | 35.57 | 26.74 | 8.22× |
 | Graph blocked plain | 113.98 | 64.41 | 33.52 | 18.15 | 12.90 | 8.83× |
 | Graph blocked Jacobi | 126.78 | 70.04 | 35.62 | 18.13 | 10.76 | 11.78× |
+| Graph blocked hybrid | 127.98 | 71.05 | 36.17 | 18.54 | 11.07 | 11.56× |
 | Mesh original plain | 729.42 | 443.33 | 234.55 | 188.66 | 176.85 | 4.12× |
-| Mesh grouped plain | 490.18 | 238.66 | 166.00 | 149.47 | 147.19 | 3.33× |
-| Mesh grouped fused | 577.94 | 300.30 | 186.19 | 160.28 | 134.03 | 4.31× |
-| Mesh grouped delta | 586.12 | 294.02 | 167.59 | 130.58 | 102.56 | 5.71× |
+| Mesh grouped plain | 490.18 | 238.66 | 166.00 | 149.47 | 142.53 | 3.44× |
+| Mesh grouped fused | 577.94 | 300.29 | 186.19 | 151.85 | 133.23 | 4.34× |
+| Mesh grouped delta | 586.12 | 294.02 | 167.59 | 129.16 | 102.56 | 5.71× |
 
 The 384×384 graph (147,456 unknowns, 1,255,796 entries) fits in L3.
 Spatial Jacobi shows the strongest scaling, but the shortest 16-core solve
@@ -95,8 +98,11 @@ pixi run build
 ```
 
 The first task installs a Release build with OpenMP under `install/`.
-Native tuning is for this machine; rebuild on a new CPU. No explicit SIMD,
-fast math, or architecture-specific kernels. The solver uses Kokkos Core,
+Native tuning is for this machine; rebuild on a new CPU. The C++ solver
+uses `-O3 -march=native -mtune=native -ffast-math -fopenmp` with GCC.
+Graph generation and final host verification retain ordinary floating-point
+semantics on GCC. No explicit SIMD or architecture-specific kernels.
+The solver uses Kokkos Core,
 not Kokkos Kernels. Python is only for setup and launching runs.
 
 ## Real mesh
