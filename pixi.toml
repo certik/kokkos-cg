@@ -11,6 +11,7 @@ build = "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKokkos_ROOT=$
 kokkos-clang = { cmd = "cmake -S ../kokkos -B kokkos-build/clang -G Ninja -DCMAKE_INSTALL_PREFIX=$PWD/install/clang -DCMAKE_BUILD_TYPE=Release -DKokkos_ENABLE_OPENMP=ON -DKokkos_ARCH_NATIVE=ON && cmake --build kokkos-build/clang -j8 && cmake --install kokkos-build/clang", env = { CXX = "clang++", CC = "clang", CXXFLAGS = "-O3 -march=native" } }
 build-clang = { cmd = "cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Release -DKokkos_ROOT=$PWD/install/clang && cmake --build build/clang", env = { CXX = "clang++", CC = "clang", CXXFLAGS = "-O3 -march=native -fno-unroll-loops" } }
 build-csr = "cmake -S . -B build/csr -G Ninja -DCMAKE_BUILD_TYPE=Release -DKokkos_ROOT=$PWD/install -DCG_SLICE_HEIGHT=1 && cmake --build build/csr"
+build-generic = "cmake -S . -B build/generic -G Ninja -DCMAKE_BUILD_TYPE=Release -DKokkos_ROOT=$PWD/install -DCG_SOLVER_TUNE=generic && cmake --build build/generic"
 
 [dependencies]
 cmake = ">=4.5.1,<5"

@@ -9,7 +9,7 @@ import sys
 from sweep import environment
 
 
-def measure(binary, case, fortran):
+def measure(binary, case, fortran, layout=None):
     side, order, variant = case["side"], case["order"], case["variant"]
     threads, repeats = int(case["threads"]), int(case["repeats"])
     if fortran:
@@ -18,6 +18,8 @@ def measure(binary, case, fortran):
     else:
         args = ["mesh" if side == "0" else side, order]
     cmd = [binary, *args, variant, str(repeats)]
+    if layout:
+        cmd.append(layout)
     output = subprocess.check_output(cmd, env=environment(threads), text=True, timeout=180)
     if fortran:
         fields = output.split()
@@ -38,19 +40,43 @@ def measure(binary, case, fortran):
     return statistics.median(float(sample[3]) for sample in samples) * 1000
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    names = ["original", "gcc_csr", "gcc_sell", "clang_sell", "lfortran"]
-    for name in names:
-        parser.add_argument(name, help="path to executable")
-    binaries = vars(parser.parse_args())
+def sweep(binaries):
+    names = list(binaries)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["order", "variant", "cores", *(name + "_ms" for name in names)])
     with open("results.csv") as reference:
         for i, case in enumerate(csv.DictReader(reference)):
             start = i % len(names)
-            times = {name: measure(binaries[name], case, name == "lfortran")
+            times = {name: measure(binaries[name], case, name.startswith("lfortran"),
+                                   "sell" if name.startswith("lfortran") and name.endswith("_sell") else None)
                      for name in names[start:] + names[:start]}
             writer.writerow([case["order"], case["variant"], case["threads"],
                              *(f"{times[name]:.3f}" for name in names)])
             sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--layouts", action="store_true",
+                        help="measure both CSR and SELL with the same Fortran binary")
+    parser.add_argument("--baseline", help="same SELL source built with the previous LFortran")
+    parser.add_argument("--tuned", help="additional GCC SELL executable with solver-specific tuning")
+    parser.add_argument("original", nargs="?", help="original GCC executable")
+    parser.add_argument("gcc_csr")
+    parser.add_argument("gcc_sell")
+    parser.add_argument("clang_sell", nargs="?", help="Clang SELL executable")
+    parser.add_argument("lfortran")
+    args = parser.parse_args()
+    if bool(args.original) != bool(args.clang_sell):
+        parser.error("provide both original and clang_sell, or omit both")
+    if args.baseline and not args.layouts:
+        parser.error("--baseline requires --layouts")
+    binaries = {name: getattr(args, name)
+                for name in ("original", "gcc_csr", "gcc_sell", "tuned", "clang_sell", "lfortran")
+                if getattr(args, name)}
+    if args.layouts:
+        binaries["lfortran_csr"] = binaries.pop("lfortran")
+        if args.baseline:
+            binaries["lfortran_baseline_sell"] = args.baseline
+        binaries["lfortran_sell"] = args.lfortran
+    sweep(binaries)

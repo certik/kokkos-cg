@@ -1,18 +1,19 @@
 module cg_solver
     use iso_fortran_env, only: real64, int16
     implicit none
-    integer, parameter :: dp = real64
+    integer, parameter :: dp = real64, height = 16
     real(dp), parameter :: tol = 1.e-8_dp
 contains
-    subroutine solve(n, nnz, row, col, offset, a, b, inv, x, r, z, p, ap, &
-                     plain, jacobi, split, compressed, iterations, residual)
-        integer, intent(in) :: n, nnz, row(n+1), col(nnz)
+    subroutine solve(n, nnz, blocks, row, col, offset, a, id, b, inv, x, r, p, ap, &
+                     plain, jacobi, split, compressed, sell, ordered, iterations, residual)
+        integer, intent(in) :: n, nnz, blocks, row(blocks+1), col(nnz), id(n)
         integer(int16), intent(in) :: offset(nnz)
         real(dp), intent(in) :: a(nnz), b(n), inv(n)
-        real(dp), intent(out) :: x(n), r(n), z(n), p(n), ap(n), residual
-        logical, intent(in) :: plain, jacobi, split, compressed
+        real(dp), intent(out) :: x(n), r(n), p(n), ap(n), residual
+        logical, intent(in) :: plain, jacobi, split, compressed, sell, ordered
         integer, intent(out) :: iterations
-        integer :: i, k, j
+        integer :: i, k, j, ib, lane, first, base(height)
+        real(dp) :: sums(height)
         real(dp) :: b2, rr, rho, next_rho, pap, alpha, beta, s
 
         b2 = 0
@@ -21,10 +22,9 @@ contains
             do concurrent (i=1:n) reduce(+:b2,rho)
                 x(i) = 0
                 r(i) = b(i)
-                z(i) = inv(i)*b(i)
-                p(i) = z(i)
+                p(i) = inv(i)*b(i)
                 b2 = b2 + b(i)*b(i)
-                rho = rho + b(i)*z(i)
+                rho = rho + b(i)*p(i)
             end do
         else
             do concurrent (i=1:n) reduce(+:b2)
@@ -43,7 +43,46 @@ contains
 
         do iterations = 1, 4000
             pap = 0
-            if (split) then
+            if (sell) then
+                do concurrent (ib=1:blocks) local(first,base,sums,lane,k,j,i) reduce(+:pap)
+                    first = (ib-1)*height
+                    do lane = 1, height
+                        sums(lane) = 0
+                        if (compressed) base(lane) = id(first+lane)
+                    end do
+                    if (compressed) then
+                        do k = row(ib), row(ib+1)-1
+                            do lane = 1, height
+                                j = base(lane) + offset((k-1)*height+lane)
+                                sums(lane) = sums(lane) + a((k-1)*height+lane)*p(j)
+                            end do
+                        end do
+                    else
+                        do k = row(ib), row(ib+1)-1
+                            do lane = 1, height
+                                j = col((k-1)*height+lane)
+                                sums(lane) = sums(lane) + a((k-1)*height+lane)*p(j)
+                            end do
+                        end do
+                    end if
+                    if (ordered) then
+                        do lane = 1, height
+                            ap(first+lane) = sums(lane)
+                        end do
+                        if (.not. split) then
+                            do lane = 1, height
+                                pap = pap + p(first+lane)*sums(lane)
+                            end do
+                        end if
+                    else
+                        do lane = 1, height
+                            i = id(first+lane)
+                            ap(i) = sums(lane)
+                            if (.not. split) pap = pap + p(i)*sums(lane)
+                        end do
+                    end if
+                end do
+            else if (split) then
                 do concurrent (i=1:n) local(k,j,s)
                     s = 0
                     do k = row(i), row(i+1)-1
@@ -55,9 +94,6 @@ contains
                         s = s + a(k)*p(j)
                     end do
                     ap(i) = s
-                end do
-                do concurrent (i=1:n) reduce(+:pap)
-                    pap = pap + p(i)*ap(i)
                 end do
             else
                 do concurrent (i=1:n) local(k,j,s) reduce(+:pap)
@@ -74,6 +110,11 @@ contains
                     pap = pap + p(i)*s
                 end do
             end if
+            if (split) then
+                do concurrent (i=1:n) reduce(+:pap)
+                    pap = pap + p(i)*ap(i)
+                end do
+            end if
             if (.not. (pap > 0)) error stop "CG breakdown"
             alpha = rho/pap
             rr = 0
@@ -82,9 +123,10 @@ contains
                 do concurrent (i=1:n) reduce(+:rr,next_rho)
                     x(i) = x(i) + alpha*p(i)
                     r(i) = r(i) - alpha*ap(i)
-                    z(i) = inv(i)*r(i)
+                    ! The product is dead after updating r; reuse its slot for z.
+                    ap(i) = inv(i)*r(i)
                     rr = rr + r(i)*r(i)
-                    next_rho = next_rho + r(i)*z(i)
+                    next_rho = next_rho + r(i)*ap(i)
                 end do
             else if (plain) then
                 do concurrent (i=1:n)
@@ -113,7 +155,7 @@ contains
             beta = next_rho/rho
             if (jacobi) then
                 do concurrent (i=1:n)
-                    p(i) = z(i) + beta*p(i)
+                    p(i) = ap(i) + beta*p(i)
                 end do
             else
                 do concurrent (i=1:n)

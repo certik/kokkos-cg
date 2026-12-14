@@ -12,36 +12,96 @@ using Range = Kokkos::RangePolicy<Kokkos::IndexType<int>>;
 constexpr int tile = std::is_same_v<Kokkos::DefaultExecutionSpace,
                                     Kokkos::DefaultHostExecutionSpace> ? 256 : 1;
 
+double dot_product(const char* label, int n, const double* x, const double* y) {
+    double result = 0;
+    Kokkos::parallel_reduce(label, Range(0, (n - 1) / tile + 1),
+        KOKKOS_LAMBDA(int block, double& acc) {
+            const int begin = block * tile;
+            const int end = begin + Kokkos::min(tile, n - begin);
+            double local = 0;
+            for (int i = begin; i < end; ++i) local += x[i] * y[i];
+            acc += local;
+        }, result);
+    return result;
+}
+
 template<bool dot, class Index>
 KOKKOS_INLINE_FUNCTION
-double multiply_slice(int block, int n, const int* starts, const int* order,
+double multiply_csr(int block, int n, const int* starts, const int* run_end,
+                    const Index* columns, const double* values, const double* p, double* Ap) {
+    constexpr bool relative = std::is_same_v<Index, int16_t>;
+    if (!run_end) {
+        const int i = block;
+        const int base = relative ? i : 0;
+        int k = starts[i];
+        const int end = starts[i + 1];
+        double sum = 0;
+        // Expose independent loads for the common short-row prefix.
+        constexpr int prefix = 6;
+        if (end - k >= prefix) {
+            for (int j = 0; j < prefix; ++j)
+                sum += values[k + j] * p[base + columns[k + j]];
+            k += prefix;
+        }
+        for (; k < end; ++k) sum += values[k] * p[base + columns[k]];
+        Ap[i] = sum;
+        return dot ? p[i] * sum : 0;
+    }
+
+    const int first = block * tile;
+    const int end = first + Kokkos::min(tile, n - first);
+    double result = 0;
+    for (int i = first; i < end;) {
+        const int last = Kokkos::min(end, run_end[i]);
+        const int start = starts[i];
+        const int length = starts[i + 1] - start;
+        auto run = [&](int width) {
+            int k = start;
+            for (int r = i; r < last; ++r) {
+                const int base = relative ? r : 0;
+                double sum = 0;
+                for (int j = 0; j < width; ++j)
+                    sum += values[k + j] * p[base + columns[k + j]];
+                Ap[r] = sum;
+                if constexpr (dot) result += p[r] * sum;
+                k += width;
+            }
+        };
+        // Dispatch once per run, not per row. Constant widths allow unrolling.
+        switch (length) {
+            case 6: run(6); break;
+            case 7: run(7); break;
+            case 8: run(8); break;
+            case 9: run(9); break;
+            case 10: run(10); break;
+            default: run(length);
+        }
+        i = last;
+    }
+    return result;
+}
+
+template<bool dot, class Index>
+KOKKOS_INLINE_FUNCTION
+double multiply_slice(int block, int n, const int* starts, const double* diag, const int* run_end,
                       const Index* columns, const double* values, const double* p, double* Ap) {
+    if constexpr (height == 1)
+        return multiply_csr<dot>(block, n, starts, run_end, columns, values, p, Ap);
     const int first = block * height;
     constexpr bool relative = std::is_same_v<Index, int16_t>;
-    int base[height] = {};
-    if constexpr (relative) {
-        for (int a = 0; a < height && first + a < n; ++a)
-            base[a] = order ? order[first + a] : first + a;
-    }
-    double sums[height] = {};
-    for (int k = starts[block]; k < starts[block + 1]; k += height) {
+    double sums[height];
+    for (int a = 0; a < height; ++a) sums[a] = diag[first + a] * p[first + a];
+    for (int b = starts[block]; b < starts[block + 1]; ++b) {
+        const int k = b * height;
         for (int a = 0; a < height; ++a) {
-            const int j = columns[k + a] + base[a];
+            const int j = columns[k + a] + (relative ? first + a : 0);
             sums[a] += values[k + a] * p[j];
         }
     }
     double result = 0;
-    if (!order && n - first >= height) {
-        for (int a = 0; a < height; ++a) {
-            Ap[first + a] = sums[a];
-            if constexpr (dot) result += p[first + a] * sums[a];
-        }
-        return result;
-    }
-    for (int a = 0; a < height && first + a < n; ++a) {
-        const int i = order ? order[first + a] : first + a;
-        Ap[i] = sums[a];
-        if constexpr (dot) result += p[i] * sums[a];
+    for (int a = 0; a < height; ++a) {
+        Ap[first + a] = sums[a];
+        if constexpr (dot) result += p[first + a] * sums[a];
     }
     return result;
 }
@@ -51,23 +111,23 @@ template<class Columns>
 double spmv_dot(const DeviceProblem& dp, const Columns& indices, bool split) {
     const int n = dp.n;
     const auto starts = dp.slice_ptr.data();
-    const auto order = dp.row_id.data();
+    const auto diag = dp.diagonal.data();
     const auto columns = indices.data();
     const auto values = dp.values.data();
     const auto p = dp.p.data();
     const auto Ap = dp.Ap.data();
-    const Range slices(0, (n - 1) / height + 1);
+    const auto run_end = dp.run_end.data();
+    const int rows_per_block = run_end ? tile : height;
+    const Range slices(0, (n - 1) / rows_per_block + 1);
     double pAp = 0;
     if (split) {
         Kokkos::parallel_for("spmv", slices, KOKKOS_LAMBDA(int i) {
-            multiply_slice<false>(i, n, starts, order, columns, values, p, Ap);
+            multiply_slice<false>(i, n, starts, diag, run_end, columns, values, p, Ap);
         });
-        Kokkos::parallel_reduce("dot", Range(0, n), KOKKOS_LAMBDA(int i, double& acc) {
-            acc += p[i] * Ap[i];
-        }, pAp);
+        pAp = dot_product("dot", n, p, Ap);
     } else {
         Kokkos::parallel_reduce("spmv_dot", slices, KOKKOS_LAMBDA(int i, double& acc) {
-            acc += multiply_slice<true>(i, n, starts, order, columns, values, p, Ap);
+            acc += multiply_slice<true>(i, n, starts, diag, run_end, columns, values, p, Ap);
         }, pAp);
     }
     if (!std::isfinite(pAp) || pAp <= 0.0)
@@ -75,28 +135,40 @@ double spmv_dot(const DeviceProblem& dp, const Columns& indices, bool split) {
     return pAp;
 }
 
-SolveResult solve_plain_cg(const DeviceProblem& dp, double tol, int max_iters) {
+// A zero guess gives both r = b and p = b in unpreconditioned CG.
+double initialize_cg(const DeviceProblem& dp) {
     const int n = dp.n;
     const auto b = dp.b.data();
+    const auto x = dp.x.data();
+    const auto r = dp.r.data();
+    const auto p = dp.p.data();
+    double bnorm2 = 0;
+    Kokkos::parallel_reduce("cg_init", Range(0, (n - 1) / tile + 1),
+        KOKKOS_LAMBDA(int block, double& acc) {
+            const int begin = block * tile;
+            const int end = begin + Kokkos::min(tile, n - begin);
+            double local = 0;
+            for (int i = begin; i < end; ++i) {
+                const double bi = b[i];
+                x[i] = 0;
+                r[i] = bi;
+                p[i] = bi;
+                local += bi * bi;
+            }
+            acc += local;
+        }, bnorm2);
+    return bnorm2;
+}
+
+SolveResult solve_plain_cg(const DeviceProblem& dp, double tol, int max_iters) {
+    const int n = dp.n;
     const auto x = dp.x.data();
     const auto r = dp.r.data();
     const auto p = dp.p.data();
     const auto Ap = dp.Ap.data();
     const Range policy(0, n);
 
-    // Zero initial guess: x = 0, r = b, p = b.
-    Kokkos::deep_copy(dp.x, 0.0);
-    Kokkos::deep_copy(dp.r, dp.b);
-    Kokkos::deep_copy(dp.p, dp.b);
-
-    double bnorm2 = 0.0;
-    Kokkos::parallel_reduce(
-        "plain_bnorm2", policy,
-        KOKKOS_LAMBDA(const int i, double& acc) {
-            const double bi = b[i];
-            acc += bi * bi;
-        },
-        bnorm2);
+    const double bnorm2 = initialize_cg(dp);
 
     if (bnorm2 == 0.0) {
         return {0, 0.0, true};
@@ -117,14 +189,7 @@ SolveResult solve_plain_cg(const DeviceProblem& dp, double tol, int max_iters) {
             "plain_axpy_r", policy, KOKKOS_LAMBDA(const int i) { r[i] -= alpha * Ap[i]; });
 
         // 5. rr_new = dot(r, r)
-        double rr_new = 0.0;
-        Kokkos::parallel_reduce(
-            "plain_dot_rr", policy,
-            KOKKOS_LAMBDA(const int i, double& acc) {
-                const double ri = r[i];
-                acc += ri * ri;
-            },
-            rr_new);
+        const double rr_new = dot_product("plain_dot_rr", n, r, r);
 
         if (!std::isfinite(rr_new)) {
             throw std::runtime_error("plain CG breakdown: non-finite residual norm");
@@ -150,7 +215,6 @@ template<class Columns>
 SolveResult solve_fused_cg(const DeviceProblem& dp, Columns col_idx, double tol, int max_iters,
                            bool split = false) {
     const int n = dp.n;
-    const auto b = dp.b.data();
     const auto x = dp.x.data();
     const auto r = dp.r.data();
     const auto p = dp.p.data();
@@ -158,18 +222,7 @@ SolveResult solve_fused_cg(const DeviceProblem& dp, Columns col_idx, double tol,
     const Range policy(0, n);
     const Range tiles(0, (n - 1) / tile + 1);
 
-    // Zero initial guess fused with r = b, p = b, and ||b||^2.
-    double bnorm2 = 0.0;
-    Kokkos::parallel_reduce(
-        "fused_init", policy,
-        KOKKOS_LAMBDA(const int i, double& acc) {
-            const double bi = b[i];
-            x[i] = 0.0;
-            r[i] = bi;
-            p[i] = bi;
-            acc += bi * bi;
-        },
-        bnorm2);
+    const double bnorm2 = initialize_cg(dp);
 
     if (bnorm2 == 0.0) {
         return {0, 0.0, true};

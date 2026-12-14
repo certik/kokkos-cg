@@ -1,0 +1,12 @@
+order,variant,cores,gcc_sell_ms,tuned_ms,lfortran_sell_ms
+shuffled,jacobi,16,19.750,20.343,21.667
+spatial,jacobi,16,4.793,5.628,5.467
+spatial,plain,16,6.898,6.767,6.947
+blocked,hybrid,16,5.164,5.093,5.391
+blocked,jacobi,16,5.658,4.676,5.230
+blocked,plain,16,6.869,6.519,6.740
+blocked,jacobi,8,7.315,7.020,7.027
+blocked,plain,8,9.012,8.706,8.555
+blocked,jacobi,4,13.701,13.290,13.263
+blocked,jacobi,2,28.085,26.595,27.486
+blocked,jacobi,1,48.140,45.817,47.189

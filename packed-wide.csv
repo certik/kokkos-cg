@@ -1,0 +1,7 @@
+order,variant,cores,gcc_wide_ms,lfortran_sell_ms
+grouped,plain,1,315.637,325.591
+grouped,fused,1,283.828,314.062
+grouped,jacobi,1,289.545,303.938
+grouped,plain,2,147.014,154.261
+grouped,fused,2,142.350,148.783
+grouped,jacobi,2,152.297,162.786

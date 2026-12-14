@@ -13,13 +13,25 @@ option(CG_FAST_MATH "Enable fast math in the timed solver only" ON)
 if(CG_FAST_MATH AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_property(SOURCE solver.cpp APPEND PROPERTY COMPILE_OPTIONS -ffast-math -fno-finite-math-only)
 endif()
+set(CG_SOLVER_TUNE "" CACHE STRING "Override -mtune for the timed solver only")
+if(CG_SOLVER_TUNE)
+    set_property(SOURCE solver.cpp APPEND PROPERTY COMPILE_OPTIONS "-mtune=${CG_SOLVER_TUNE}")
+endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_test(NAME partial_slice COMMAND cg 2 shuffled jacobi 1)
+    set_tests_properties(partial_slice PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2;OMP_PROC_BIND=false")
     # 625 rows exercise a partial slice and a partial reduction tile.
     foreach(variant plain fused jacobi hybrid delta split)
         add_test(NAME shuffled_${variant} COMMAND cg 25 shuffled ${variant} 1)
         set_tests_properties(shuffled_${variant} PROPERTIES
+            ENVIRONMENT "OMP_NUM_THREADS=2;OMP_PROC_BIND=false")
+    endforeach()
+    # Equal-length CSR runs can span a reduction tile boundary.
+    foreach(variant jacobi delta split)
+        add_test(NAME blocked_${variant} COMMAND cg 33 blocked ${variant} 1)
+        set_tests_properties(blocked_${variant} PROPERTIES
             ENVIRONMENT "OMP_NUM_THREADS=2;OMP_PROC_BIND=false")
     endforeach()
 endif()

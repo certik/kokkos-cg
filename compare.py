@@ -1,4 +1,5 @@
 """Run the Fortran ports on the cases recorded in the Kokkos results."""
+import argparse
 import csv
 import statistics
 import subprocess
@@ -7,10 +8,12 @@ import sys
 from sweep import environment
 
 
-def measure(compiler, threads, problem, variant, repeats):
+def measure(compiler, threads, problem, variant, repeats, layout=None):
     binary = {"gfortran": f"build/gnu/cg-{threads}", "flang": "build/flang/cg",
               "lfortran": "build/lf/cg"}[compiler]
     cmd = [binary, f"data/{problem}.bin", variant, str(repeats)]
+    if layout:
+        cmd.append(layout)
     output = subprocess.check_output(cmd, env=environment(threads), text=True, timeout=180)
     fields = output.split()  # List-directed output may wrap across records.
     if len(fields) != repeats * 7:
@@ -23,13 +26,22 @@ def measure(compiler, threads, problem, variant, repeats):
     return samples
 
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--check-only", action="store_true", help="only run the small CSR and SELL checks")
+args = parser.parse_args()
 compilers = ("gfortran", "flang", "lfortran")
 for compiler in compilers:
     for variant in ("plain", "fused", "delta", "split", "jacobi", "hybrid"):
-        sample, = measure(compiler, 4, "25-blocked", variant, 1)
-        # Reduction order can move the tolerance crossing by an iteration.
-        if sample[:2] != ["625", "5067"] or int(sample[2]) <= 0:
-            raise ValueError(f"unexpected small solve: {compiler} {variant} {sample}")
+        # Partial final slice, both contiguous and scattered output paths.
+        for problem, layout in [("25-blocked", None), ("25-blocked", "sell"),
+                                ("25-shuffled", "sell")]:
+            sample, = measure(compiler, 4, problem, variant, 1, layout)
+            # Reduction order can move the tolerance crossing by an iteration.
+            if sample[:2] != ["625", "5067"] or int(sample[2]) <= 0:
+                raise ValueError(f"unexpected small solve: {compiler} {problem} {layout} {variant} {sample}")
+
+if args.check_only:
+    sys.exit(0)
 
 writer = csv.writer(sys.stdout, lineterminator="\n")
 writer.writerow(["order", "variant", "threads", "compiler", "repeats", "iterations_min",

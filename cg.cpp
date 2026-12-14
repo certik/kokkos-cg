@@ -24,6 +24,7 @@ constexpr double kShift = 0.02;
 constexpr uint64_t kSeed = 0x9e3779b97f4a7c15ULL;
 
 enum class Ordering { Spatial, Shuffled, Blocked };
+
 struct SplitMix64 {
     uint64_t state;
 
@@ -234,21 +235,23 @@ Kokkos::View<T*> upload(const std::string& name, const std::vector<T>& src) {
     return dst;
 }
 
-DeviceProblem upload_problem(const HostProblem& hp, bool compressed) {
+DeviceProblem upload_problem(const HostProblem& hp, bool compressed, std::vector<int>& packed_row) {
     DeviceProblem dp;
-    dp.n = hp.n;
-    dp.inv_diag = upload("inv_diag", hp.inv_diag);
-    dp.b = upload("b", hp.b);
-    dp.x = Kokkos::View<double*>("x", hp.n);
-    dp.r = Kokkos::View<double*>("r", hp.n);
-    dp.p = Kokkos::View<double*>("p", hp.n);
-    dp.Ap = Kokkos::View<double*>("Ap", hp.n);
+    if (hp.n > std::numeric_limits<int>::max() - (height - 1))
+        throw std::runtime_error("padded vectors exceed 32-bit indexing");
+    dp.n = ((hp.n - 1) / height + 1) * height;
+    dp.x = Kokkos::View<double*>("x", dp.n);
+    dp.r = Kokkos::View<double*>("r", dp.n);
+    dp.p = Kokkos::View<double*>("p", dp.n);
+    dp.Ap = Kokkos::View<double*>("Ap", dp.n);
 
-    // SELL-C-sigma: schedule similar-length rows together, leaving vector
-    // indices unchanged. With height 1 this is exactly the input CSR.
+    // Apply the local SELL permutation to both axes and the vectors, so
+    // consecutive lanes can read p and store Ap without a row lookup.
     auto length = [&](int i) { return hp.row_ptr[i + 1] - hp.row_ptr[i]; };
     std::vector<int> order(hp.n);
     std::iota(order.begin(), order.end(), 0);
+    packed_row.resize(hp.n);
+    std::vector<int> diag_pos;
     if constexpr (height > 1) {
         for (int first = 0; first < hp.n;) {
             const int last = first + std::min(512, hp.n - first);
@@ -256,7 +259,55 @@ DeviceProblem upload_problem(const HostProblem& hp, bool compressed) {
                              [&](int i, int j) { return length(i) < length(j); });
             first = last;
         }
-        if (!std::is_sorted(order.begin(), order.end())) dp.row_id = upload("row_id", order);
+        for (int i = 0; i < hp.n; ++i) packed_row[order[i]] = i;
+        if (compressed) {
+            bool fits = true;
+            for (int i = 0; i < hp.n; ++i) {
+                for (int k = hp.row_ptr[i]; k < hp.row_ptr[i + 1]; ++k) {
+                    const int j = hp.col_idx[k];
+                    if (!std::in_range<int16_t>(j - i))
+                        throw std::runtime_error("column offset exceeds int16; reorder or use fused");
+                    if (!std::in_range<int16_t>(packed_row[j] - packed_row[i])) fits = false;
+                }
+            }
+            // Sorting must not make an otherwise representable matrix invalid.
+            if (!fits) {
+                std::iota(order.begin(), order.end(), 0);
+                packed_row = order;
+            }
+        }
+        std::vector<double> b(dp.n), inv(dp.n), diag(dp.n);
+        diag_pos.resize(hp.n);
+        for (int i = 0; i < hp.n; ++i) {
+            const int row = order[i];
+            b[i] = hp.b[row];
+            inv[i] = hp.inv_diag[row];
+            int k = hp.row_ptr[row];
+            while (k < hp.row_ptr[row + 1] && hp.col_idx[k] != row) ++k;
+            if (k == hp.row_ptr[row + 1]) throw std::runtime_error("missing diagonal");
+            diag_pos[row] = k;
+            diag[i] = hp.values[k];
+        }
+        dp.b = upload("b", b);
+        dp.inv_diag = upload("inv_diag", inv);
+        dp.diagonal = upload("diagonal", diag);
+    } else {
+        packed_row = order;
+        dp.inv_diag = upload("inv_diag", hp.inv_diag);
+        dp.b = upload("b", hp.b);
+        // Use the existing row order. A run endpoint lets the solver skip
+        // reading the intermediate CSR offsets on every iteration.
+        std::vector<int> ends(hp.n);
+        int runs = 0;
+        for (int i = hp.n - 1; i >= 0; --i) {
+            if (i + 1 == hp.n || length(i) != length(i + 1)) {
+                ends[i] = i + 1;
+                ++runs;
+            } else {
+                ends[i] = ends[i + 1];
+            }
+        }
+        if (runs <= hp.n / 4) dp.run_end = upload("run_end", ends);
     }
 
     std::vector<int> starts{0}, columns;
@@ -267,19 +318,24 @@ DeviceProblem upload_problem(const HostProblem& hp, bool compressed) {
     else columns.reserve(hp.nnz);
     for (int first = 0; first < hp.n;) {
         const int count = std::min(height, hp.n - first);
-        // Heights divide 512, so the last row in each slice is the longest.
-        const int width = length(order[first + count - 1]);
-        if (width > (std::numeric_limits<int>::max() - starts.back()) / height)
+        constexpr int skip = height > 1 ? 1 : 0;
+        int width = 0;
+        for (int a = 0; a < count; ++a)
+            width = std::max(width, length(order[first + a]) - skip);
+        if (width > std::numeric_limits<int>::max() / height - starts.back())
             throw std::runtime_error("packed matrix exceeds 32-bit indexing");
         for (int k = 0; k < width; ++k) {
             for (int a = 0; a < height; ++a) {
                 const int row = a < count ? order[first + a] : 0;
-                const bool valid = a < count && k < length(row);
-                const int pos = valid ? hp.row_ptr[row] + k : 0;
-                const int col = valid ? hp.col_idx[pos] : row;
+                const bool valid = a < count && k < length(row) - skip;
+                int pos = valid ? hp.row_ptr[row] + k : 0;
+                if constexpr (height > 1) {
+                    if (valid && pos >= diag_pos[row]) ++pos;
+                }
+                const int col = valid ? packed_row[hp.col_idx[pos]] : first + a;
                 values.push_back(valid ? hp.values[pos] : 0.0);
                 if (compressed) {
-                    const int delta = col - row;
+                    const int delta = col - (first + a);
                     if (!std::in_range<int16_t>(delta))
                         throw std::runtime_error("column offset exceeds int16; reorder or use fused");
                     offsets.push_back(static_cast<int16_t>(delta));
@@ -288,7 +344,7 @@ DeviceProblem upload_problem(const HostProblem& hp, bool compressed) {
                 }
             }
         }
-        starts.push_back(static_cast<int>(values.size()));
+        starts.push_back(static_cast<int>(values.size()) / height);
         first += count;
     }
     dp.slice_ptr = upload("slice_ptr", starts);
@@ -407,7 +463,8 @@ int main(int argc, char* argv[]) {
 
         const HostProblem hp = load();
         const bool compressed = variant == Variant::Delta || variant == Variant::Split;
-        const DeviceProblem dp = upload_problem(hp, compressed);
+        std::vector<int> packed_row;
+        const DeviceProblem dp = upload_problem(hp, compressed, packed_row);
         const int max_iters = std::max(1000, 10 * side);
 
         auto run_once = [&]() -> SolveResult {
@@ -446,13 +503,13 @@ int main(int argc, char* argv[]) {
         for (int row = 0; row < hp.n; ++row) {
             double ax = 0.0;
             for (int k = hp.row_ptr[row]; k < hp.row_ptr[row + 1]; ++k) {
-                ax += hp.values[k] * h_x(hp.col_idx[k]);
+                ax += hp.values[k] * h_x(packed_row[hp.col_idx[k]]);
             }
             const double ri = hp.b[row] - ax;
             res2 += ri * ri;
             b2 += hp.b[row] * hp.b[row];
 
-            const double ei = h_x(row) - hp.x_true[row];
+            const double ei = h_x(packed_row[row]) - hp.x_true[row];
             err2 += ei * ei;
             xtrue2 += hp.x_true[row] * hp.x_true[row];
         }

@@ -11,7 +11,8 @@ enum class Variant { Plain, Fused, Jacobi, Delta, Split, Hybrid };
 struct DeviceProblem {
     int n = 0;
     Kokkos::View<int*> slice_ptr;
-    Kokkos::View<int*> row_id;
+    Kokkos::View<double*> diagonal;
+    Kokkos::View<int*> run_end;
     Kokkos::View<int*> col_idx;
     Kokkos::View<int16_t*> offsets;
     Kokkos::View<double*> values;

@@ -35,11 +35,12 @@ if __name__ == "__main__":
     parser.add_argument("size")
     parser.add_argument("order")
     parser.add_argument("variants", nargs="+")
+    parser.add_argument("--binary", default="build/cg", help="Kokkos executable to benchmark")
     parser.add_argument("--cores", type=int, nargs="+", default=[1, 2, 4, 8, 16])
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--compact", action="store_true")
     args = parser.parse_args()
     for count in args.cores:
         for variant in args.variants:
-            subprocess.run(["build/cg", args.size, args.order, variant, str(args.repeats)],
+            subprocess.run([args.binary, args.size, args.order, variant, str(args.repeats)],
                            env=environment(count, args.compact), check=True)

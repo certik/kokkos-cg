@@ -31,3 +31,4 @@ for order in spatial blocked shuffled; do
     build/cg 384 "$order" export 1
 done
 build/cg 25 blocked export 1
+build/cg 25 shuffled export 1
