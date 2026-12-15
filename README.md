@@ -1,6 +1,55 @@
 # Sparse conjugate gradients with Kokkos
 
-## Packed Fortran and symmetric tiles vs. four Kokkos builds
+## Four Fortran layouts vs. four Kokkos builds
+
+**LFortran won 48/65 cases**, including 37/39 at 4–16 physical cores and
+all 21 mesh cases in that range. Kokkos led 15/26 at one and two cores.
+[All eight medians in milliseconds](edge-results.csv) ·
+[Fortran layouts](#fortran-layouts) · [Compiler setup](#reproducing-the-six-pr-comparison)
+
+| Cores | LF wins | Geometric mean speedup | Blocked Jacobi: Kokkos ms | LF SELL ms |
+|---:|---:|---:|---:|---:|
+| 1 | 5/13 | 0.990× | 47.164 | 43.537 |
+| 2 | 6/13 | 0.986× | 26.530 | 25.268 |
+| 4 | 12/13 | 1.128× | 12.964 | 12.329 |
+| 8 | 13/13 | 1.239× | 7.193 | 6.461 |
+| 16 | 12/13 | 1.293× | 4.682 | 5.014 |
+| All | **48/65** | **1.120×** | | |
+
+Ryzen 9 9955HX, one warmup and five timed solves per case and option
+(2,600 timed solves). Each row compares the lowest median of the four GCC
+Kokkos builds (CSR, native SELL, generic SELL, wide SELL) with the lowest
+median of four layouts in one six-patch LFortran LLVM 23 executable.
+Speedup is the geometric mean of Kokkos time divided by LF time. This is
+per-case selection, not an automatic policy. Fixed SELL alone won 33/65
+against the Kokkos minimum (1.004×). LF led by more than 1.03× in 36 cases,
+Kokkos in 10, with 19 inside that band.
+
+The new `edges` layout was fastest among the Fortran options in 18 cases,
+SELL in 44 and `symmetric` in three. **Excluding `edges` from this same run**
+gives 42/65 and 1.070×, so six additional wins are attributable to the
+layout. The earlier 38/65 sweep was a separate run. Graph results were
+23/30 (1.034×), mesh 25/35 (1.201×). Eight-core grouped delta took
+64.263 ms vs. 108.739 ms (1.69×), while four-core thermal plain was
+nearly tied at 163.154 vs. 163.457 ms.
+
+A [21-solve repeat](edge-repeat.csv) of 16-core blocked Jacobi reversed
+the result: LF SELL 4.414 ms vs. the best of four Kokkos builds at
+4.670 ms. Neither this repeat nor the [earlier three-row screen](edge-four.csv)
+replaces any primary measurement.
+
+The first run stopped at row 13 under the default one-CPU guard. We
+restarted from row one with a two-CPU in-run limit, keeping the same
+pre-run idle check. All 65 rows passed on their first attempt in that run.
+To reproduce the full comparison with the current source:
+
+```sh
+pixi run python tune.py --layouts --symmetric --edges --guard --max-other-cpus 2 \
+    --tuned build/generic/cg --wide build/wide/cg \
+    build/csr/cg build/cg build/lf/cg > edge-results.csv 2> edge-load.log
+```
+
+## Previous comparison: packed Fortran and symmetric tiles (`faa5b1d`)
 
 **Blocked Jacobi CG, 384×384 graph**, Ryzen 9 9955HX. Median milliseconds
 per complete solve, five solves after one warmup. Lower is better.
@@ -304,7 +353,7 @@ this machine. Small timing differences are not conclusive.
 ### Fortran layouts
 
 The optional fourth argument to the Fortran driver is `csr` (default),
-`sell` or `symmetric`. The last two keep the diagonal in a separate
+`sell`, `symmetric` or `edges`. The last three keep the diagonal in a separate
 contiguous vector. All layouts use double precision, the same stopping
 rule and the same independent check against the original CSR matrix.
 
@@ -322,6 +371,30 @@ writes another worker's output. This reduces matrix traffic at the cost of
 indirect writes and less parallelism. For example, the graph only has nine
 tiles, too few to keep 16 cores busy. Both compressed modes still use checked
 16-bit displacements. Setup and verification are outside the timed region.
+
+`edges` keeps exactly the same tiles and symmetry checks as `symmetric`.
+Instead of visiting each row's short lists, it streams two lists per tile:
+internal edges and boundary edges. Each weight has two endpoints. In
+`delta` and `split`, they are a 16-bit tile-local row and a checked signed
+16-bit displacement from that row; otherwise they are two 32-bit indices.
+Packing transposes each complete batch of 512 edges as 16 groups of 32,
+so consecutive contributions are less likely to update the same vector
+element. A partial batch stays in order. The permutation applies to edges,
+not vertices, and the loop over tiles is still `do concurrent`.
+
+The extra index per edge costs bandwidth compared with `symmetric`, but
+removing the per-row loops helps when the CPU is not yet bandwidth-bound.
+The driver currently constructs `edges` from `symmetric`, so both sets
+of arrays coexist during conversion. The timed solve only uses the final
+layout. Add `--edges` to the `tune.py` command below to include it.
+
+On a shared Linux host, `tune.py --guard` waits for a one-second sample
+below 0.85 busy CPUs before starting each row. It subtracts child process
+CPU seconds from system busy time over the whole row. If the remaining
+load reaches `--max-other-cpus` (default one), the runner discards **all** columns and
+retries in the same order. This is a contention check, not a filter on
+solve times. It stops after three minutes without an idle sample or ten
+unsuccessful attempts at a row. Redirect stderr to keep the load log.
 
 ### Reproducing the six-PR comparison
 

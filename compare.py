@@ -34,7 +34,8 @@ for compiler in compilers:
     for variant in ("plain", "fused", "delta", "split", "jacobi", "hybrid"):
         # Partial final slices with both blocked and shuffled inputs.
         for problem, layout in [("25-blocked", None), ("25-blocked", "sell"),
-                                ("25-shuffled", "sell"), ("25-shuffled", "symmetric")]:
+                                ("25-shuffled", "sell"), ("25-shuffled", "symmetric"),
+                                ("25-shuffled", "edges")]:
             sample, = measure(compiler, 4, problem, variant, 1, layout)
             # Reduction order can move the tolerance crossing by an iteration.
             if sample[:2] != ["625", "5067"] or int(sample[2]) <= 0:

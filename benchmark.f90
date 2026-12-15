@@ -12,7 +12,7 @@ program benchmark
     integer(int16), allocatable :: offset(:)
     real(dp), allocatable :: a(:), b(:), exact(:), inv(:), x(:), r(:), p(:), ap(:)
     real(dp) :: residual, s, err, norm, true_res, rel_err
-    logical :: plain, jacobi, compressed, split, sell, symmetric
+    logical :: plain, jacobi, compressed, split, sell, symmetric, edges
 
     call get_command_argument(1, path)
     call get_command_argument(2, variant)
@@ -20,7 +20,8 @@ program benchmark
     read(arg,*) repeats
     call get_command_argument(4, arg)
     sell = arg == "sell"
-    symmetric = arg == "symmetric"
+    edges = arg == "edges"
+    symmetric = arg == "symmetric" .or. edges
     if (.not. (sell .or. symmetric .or. arg == "" .or. arg == "csr")) error stop "invalid layout"
     if (repeats < 1) error stop "invalid repeats"
     plain = variant == "plain"
@@ -69,15 +70,16 @@ program benchmark
 
     if (sell) call pack_slices()
     if (symmetric) call pack_tiles()
+    if (edges) call flatten_tiles()
     call system_clock(count_rate=rate)
     do rep = 0, repeats
         call system_clock(t0)
         if (sell .or. symmetric) then
             call solve(nv,packed,blocks,starts,columns,offset,values,diag,rhs,inverse,x,r,p,ap, &
-                       plain,jacobi,split,compressed,sell,symmetric,iterations,residual)
+                       plain,jacobi,split,compressed,sell,symmetric,edges,iterations,residual)
         else
             call solve(n,nnz,n,row,col,offset,a,inv,b,inv,x,r,p,ap, &
-                       plain,jacobi,split,compressed,sell,symmetric,iterations,residual)
+                       plain,jacobi,split,compressed,sell,symmetric,edges,iterations,residual)
         end if
         call system_clock(t1)
         if (rep == 0) cycle
@@ -139,6 +141,55 @@ contains
             end do
         end do
         starts(blocks+1) = packed+1
+    end subroutine
+
+    subroutine flatten_tiles()
+        integer, parameter :: batch = 512, lanes = 16
+        integer :: first, part, u, v, src, dst, block, count, length, slot, base
+        integer, allocatable :: endpoints(:), bounds(:)
+        real(dp), allocatable :: weights(:)
+        if (packed > huge(packed)/2) error stop "too many edge endpoints"
+        if (compressed .and. tile > huge(0_int16)) error stop "tile index exceeds int16"
+        blocks = 2*((n-1)/tile+1)
+        deallocate(offset)
+        allocate(bounds(blocks+1),weights(packed),endpoints(2*packed),offset(2*packed))
+        bounds(1) = 1
+        block = 0
+        do first = 0, n-1, tile
+            do part = 1, 2
+                block = block+1
+                length = 0
+                do u = first+1, min(n,first+tile)
+                    length = length + (starts(2*u-1+part)-starts(2*u-2+part))
+                end do
+                ! Transpose complete batches to separate updates to the same
+                ! endpoint. Leave a partial tail in its original order.
+                count = 0
+                do u = first+1, min(n,first+tile)
+                    do src = starts(2*u-2+part), starts(2*u-1+part)-1
+                        v = columns(src)
+                        base = (count/batch)*batch
+                        slot = mod(count,batch)
+                        if (base+batch <= length) slot = mod(slot,batch/lanes)*lanes+slot/(batch/lanes)
+                        dst = bounds(block)+base+slot
+                        count = count+1
+                        weights(dst) = values(src)
+                        if (compressed) then
+                            offset(2*dst-1) = int(u-first,int16)
+                            offset(2*dst) = int(v-u,int16)
+                        else
+                            endpoints(2*dst-1) = u
+                            endpoints(2*dst) = v
+                        end if
+                    end do
+                end do
+                bounds(block+1) = bounds(block)+length
+            end do
+        end do
+        if (bounds(blocks+1) /= packed+1) error stop "incorrect edge count"
+        call move_alloc(bounds,starts)
+        call move_alloc(endpoints,columns)
+        call move_alloc(weights,values)
     end subroutine
 
     subroutine pack_slices()

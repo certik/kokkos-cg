@@ -1,0 +1,4 @@
+order,variant,cores,kokkos_build,kokkos_ms,lfortran_edges_ms
+grouped,delta,4,wide,108.707,89.287
+grouped,split,4,wide,109.876,89.53
+grouped,plain,4,wide,133.81,97.979
